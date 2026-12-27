@@ -1,0 +1,82 @@
+{
+  "llm": {
+    "base_url": "http://127.0.0.1:8080/v1",
+    "api_key": "",
+    "model": "local-model",
+    "temperature": 0.2,
+    "max_iterations": 8,
+    "timeout_sec": 60
+  },
+  "workspace": "~/.tars/workspace",
+  "db_path": "~/.tars/tars.db",
+  "session_window": 20,
+  "auto_speak": true,
+  "voice": {
+    "enabled": true,
+    "command": "uv",
+    "args": ["run", "--project", "workers", "python", "workers/voice_listener.py"]
+  },
+  "bridge": {
+    "enabled": false,
+    "listen_addr": "127.0.0.1:8788",
+    "token": "",
+    "allowed_sources": ["homekit", "matter"],
+    "cooldown_seconds": 5,
+    "sync_timeout_ms": 1500,
+    "sync_targets": [
+      {
+        "name": "homekit",
+        "url": "http://127.0.0.1:8789/state"
+      }
+    ],
+    "workers": {
+      "homekit": {
+        "bridge_name": "TARS Bridge",
+        "bind_ip": "192.168.xx.xx",
+        "hap_port": 51826,
+        "sync_listen_addr": "127.0.0.1:8789",
+        "pin": "",
+        "state_file": "~/.tars/homekit/accessory.state"
+      }
+    }
+  },
+  "siri": {
+    "enabled": false,
+    "listen_addr": "192.168.xx.xx:8787",
+    "token": "",
+    "tls_cert": "~/.tars/certs/tars.pem",
+    "tls_key": "~/.tars/certs/tars-key.pem",
+    "allow_insecure_http": false,
+    "cert_warn_days": 30,
+    "sync_timeout_seconds": 30
+  },
+  "wake_words": ["hey tars", "塔斯"],
+  "kws_threshold": 0.5,
+  "allow_from": [],
+  "mcp_servers": [
+    {
+      "name": "ocr",
+      "transport": "stdio",
+      "command": "uv",
+      "args": ["run", "--project", "workers", "python", "workers/ocr_mcp.py"],
+      "on_demand": true,
+      "requires_confirm": false
+    },
+    {
+      "name": "tts",
+      "transport": "stdio",
+      "command": "uv",
+      "args": ["run", "--project", "workers", "python", "workers/tts_mcp.py"],
+      "on_demand": true,
+      "requires_confirm": false
+    },
+    {
+      "name": "stt",
+      "transport": "http",
+      "url": "http://127.0.0.1:8765/mcp",
+      "on_demand": false,
+      "requires_confirm": false
+    }
+  ],
+  "cron": []
+}

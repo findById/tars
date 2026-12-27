@@ -1,0 +1,25 @@
+[Unit]
+Description=TARS Persistent Smart-Switch MCP Plugin (Streamable HTTP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tars
+ExecStart=/opt/tars/workers/.venv/bin/python /opt/tars/workers/mock_switch_mcp.py --transport streamable-http --host 127.0.0.1 --port 8766 --state-file /var/lib/tars-switch/mock_switches.json
+Restart=on-failure
+RestartSec=3
+
+User=tars-switch
+Group=tars-switch
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/tars-switch
+InaccessiblePaths=/var/lib/tars/workspace /var/lib/tars/tars.db /etc/tars/tars.env
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

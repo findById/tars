@@ -1,0 +1,30 @@
+[Unit]
+Description=TARS Isolated Apple Home (HomeKit HAP) Bridge Worker
+After=network-online.target tars.service
+Wants=network-online.target tars.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tars
+# Contains ONLY TARS_BRIDGE_TOKEN, TARS_HOMEKIT_PIN, TARS_HOMEKIT_BIND_IP (no LLM API keys)
+EnvironmentFile=/etc/tars/homekit.env
+ExecStart=/opt/tars/workers/.venv/bin/python /opt/tars/workers/homekit_hap.py --config /etc/tars/bridge-homekit.json
+Restart=on-failure
+RestartSec=5
+
+# Strict process & filesystem isolation: cannot read TARS workspace, SQLite DB, or LLM secrets
+User=tars-homekit
+Group=tars-homekit
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/tars-homekit
+InaccessiblePaths=/var/lib/tars/workspace /var/lib/tars/tars.db /etc/tars/tars.env
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

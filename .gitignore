@@ -1,0 +1,31 @@
+# Build outputs
+bin/
+
+# Python virtualenvs & caches
+workers/.venv/
+**/__pycache__/
+**/.pytest_cache/
+*.pyc
+
+# Local runtime configs, secrets, certs, and pairing state
+config.json
+.env
+.env.*
+*.env
+*.pem
+*.key
+*.crt
+*.state
+
+# SQLite, logs, PIDs, and local media/models
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.pid
+*.wav
+*.mp3
+*.onnx
+
+# OS metadata
+.DS_Store

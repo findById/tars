@@ -143,8 +143,8 @@ func TestWebAuthUploadSearchAndKeywords(t *testing.T) {
 	// 3. Authenticated upload ingests & archives document.
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
-	fw, _ := mw.CreateFormFile("file", "case_brief.txt")
-	_, _ = fw.Write([]byte("当事人张某于2026年签署技术合作合同，约定仲裁地为上海。"))
+	fw, _ := mw.CreateFormFile("file", "architecture_note.txt")
+	_, _ = fw.Write([]byte("团队于2026年完成了分布式检索架构升级，默认部署节点位于上海机房。"))
 	_ = mw.Close()
 
 	req := httptest.NewRequest(http.MethodPost, "/api/upload", &body)
@@ -157,12 +157,12 @@ func TestWebAuthUploadSearchAndKeywords(t *testing.T) {
 	}
 
 	// 4. Knowledge search finds uploaded excerpt.
-	req = httptest.NewRequest(http.MethodGet, "/api/knowledge/search?q=仲裁地", nil)
+	req = httptest.NewRequest(http.MethodGet, "/api/knowledge/search?q=分布式检索", nil)
 	req.Header.Set("Authorization", "Bearer secret-web-token")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "case_brief.txt") {
-		t.Fatalf("expected search hit for case_brief.txt, got %d %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "architecture_note.txt") {
+		t.Fatalf("expected search hit for architecture_note.txt, got %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 5. Hidden/invalid filename is rejected with 400 and traversal filename is never accepted.
@@ -237,7 +237,7 @@ func TestWebAuthUploadSearchAndKeywords(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer secret-web-token")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "case_brief.txt") {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "architecture_note.txt") {
 		t.Fatalf("knowledge doc detail failed: %d %s", rec.Code, rec.Body.String())
 	}
 
@@ -245,7 +245,7 @@ func TestWebAuthUploadSearchAndKeywords(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer secret-web-token")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "仲裁地为上海") {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "上海机房") {
 		t.Fatalf("knowledge file download failed: %d %s", rec.Code, rec.Body.String())
 	}
 
@@ -276,7 +276,7 @@ func TestWebAuthUploadSearchAndKeywords(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer secret-web-token")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "仲裁地为上海") {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "上海机房") {
 		t.Fatalf("inline knowledge file failed: %d", rec.Code)
 	}
 

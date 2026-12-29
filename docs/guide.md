@@ -183,7 +183,7 @@ Create a new Shortcut named **`Ask TARS`** (or **`问塔斯`** for Chinese Siri)
 ## 7. Connect Smart-Home Bridge (Apple Home / Future Matter / Home Assistant)
 
 ### 7.1 End-to-End Simulated Smart Switches
-Mount `workers/mock_switch_mcp.py` under `mcp_servers` (`stdio` on-demand or persistent `Streamable HTTP` at `http://127.0.0.1:8766/mcp`, `"requires_confirm": false`). It persists simulated switch states (`living_room_light` / `desk_lamp`) to `~/.tars/runtime/mock_switches.json` so you can test natural-language voice/Siri control end to end.
+Install the reference plugin [`examples/plugins/mock_switch/`](../examples/plugins/mock_switch/) into `~/.tars/plugins/mock_switch/` (or mount `examples/plugins/mock_switch/mock_switch_mcp.py` under `mcp_servers` via `stdio` or `Streamable HTTP` at `http://127.0.0.1:8766/mcp`). It persists simulated switch states (`living_room_light` / `desk_lamp`) to `~/.tars/runtime/mock_switches.json` so you can test natural-language voice/Siri control end to end.
 
 ### 7.2 Pair Apple Home (`workers/homekit_hap.py`)
 1. Enable `bridge` and `bridge.workers.homekit` in `~/.tars/config.json` with an explicit LAN `bind_ip` and a strong 8-digit PIN (`XXX-XX-XXX`; weak/default PINs are rejected).

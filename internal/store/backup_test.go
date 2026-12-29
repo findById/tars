@@ -17,18 +17,18 @@ func TestBackupAndRestoreVaultIntegrity(t *testing.T) {
 	}
 	defer db.Close()
 
-	if _, err := db.AddTodo("检查合同续签日期"); err != nil {
+	if _, err := db.AddTodo("检查证书续签日期"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.UpsertKnowledgeDoc(KnowledgeDoc{
-		Title: "nda.md", ArchivePath: "archive/2026-12/nda.md", DocType: "text", DocHash: "h1", Summary: "保密协议",
-	}, []DocChunk{{ChunkIndex: 1, Locator: "part 1", Content: "双方承担永久保密义务。"}}); err != nil {
+		Title: "release_notes.md", ArchivePath: "archive/2026-12/release_notes.md", DocType: "text", DocHash: "h1", Summary: "版本发布说明",
+	}, []DocChunk{{ChunkIndex: 1, Locator: "part 1", Content: "本版本支持在线一致性热备。"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(srcWS, "archive", "2026-12"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(srcWS, "archive", "2026-12", "nda.md"), []byte("双方承担永久保密义务。"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(srcWS, "archive", "2026-12", "release_notes.md"), []byte("本版本支持在线一致性热备。"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(srcWS, "SOUL.md"), []byte("# TARS"), 0o644); err != nil {
@@ -58,15 +58,15 @@ func TestBackupAndRestoreVaultIntegrity(t *testing.T) {
 	defer restoredDB.Close()
 
 	todos, err := restoredDB.ListTodos(true)
-	if err != nil || len(todos) != 1 || todos[0].Text != "检查合同续签日期" {
+	if err != nil || len(todos) != 1 || todos[0].Text != "检查证书续签日期" {
 		t.Fatalf("restored todos mismatch: %+v (err=%v)", todos, err)
 	}
-	hits, err := restoredDB.SearchKnowledge("永久保密", 5)
+	hits, err := restoredDB.SearchKnowledge("一致性热备", 5)
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("restored knowledge search mismatch: %+v (err=%v)", hits, err)
 	}
-	raw, err := os.ReadFile(filepath.Join(dstWS, "archive", "2026-12", "nda.md"))
-	if err != nil || string(raw) != "双方承担永久保密义务。" {
+	raw, err := os.ReadFile(filepath.Join(dstWS, "archive", "2026-12", "release_notes.md"))
+	if err != nil || string(raw) != "本版本支持在线一致性热备。" {
 		t.Fatalf("restored archive file mismatch: %q (err=%v)", string(raw), err)
 	}
 }

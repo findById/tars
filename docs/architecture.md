@@ -45,15 +45,16 @@ flowchart LR
     end
 
     subgraph Storage["Dual-Track Persistence (~/.tars)"]
-        SQLITE["SQLite (modernc.org/sqlite)<br/>todos · ocr_docs · memories(FTS5) · audit_log"]
-        WS["Workspace Soft Memory (os.Root)<br/>SOUL.md · USER.md · MEMORY.md<br/>skills/*/SKILL.md · sessions/*.json"]
+        SQLITE["SQLite WAL + FTS5 (modernc.org/sqlite)<br/>todos · knowledge_docs/chunks · memories · audit_log"]
+        WS["Workspace Soft Memory (os.Root)<br/>SOUL.md · USER.md · MEMORY.md<br/>skills/*/SKILL.md · archive/ · sessions/*.json"]
     end
 
     subgraph Workers["Isolated Out-of-Process Workers / Plugins"]
-        W_OCR["ocr_mcp.py (stdio on-demand)<br/>RapidOCR"]
-        W_TTS["tts_mcp.py (stdio persistent)<br/>EN Kokoro + ZH Matcha/Vocos"]
-        W_STT["stt_mcp.py (stdio/HTTP)<br/>SenseVoice + KWS"]
-        W_SW["mock_switch_mcp.py (stdio/HTTP)<br/>Simulated Switches / Future ha_mcp.py"]
+        W_OCR["ocr_mcp.py (stdio on-demand)<br/>PyMuPDF Tables + RapidOCR + DOCX"]
+        W_TTS["tts_mcp.py (stdio persistent)<br/>EN Kokoro + ZH Matcha/Vocos + flock/tts_stop"]
+        W_STT["stt_mcp.py (stdio/HTTP)<br/>SenseVoice + Long-Audio Timestamps"]
+        W_SHIM["openai_cli_shim.py (optional)<br/>CLI-to-OpenAI Adapter"]
+        W_PLG["examples/plugins/* (weather, mock_switch)<br/>Declarative ~/.tars/plugins/*"]
     end
 
     LLM["OpenAI-Compatible LLM Endpoint<br/>DeepSeek / MLX / Ollama / codex://local"]
@@ -78,7 +79,7 @@ flowchart LR
     MCP_B --> W_OCR
     MCP_B --> W_TTS
     MCP_B --> W_STT
-    MCP_B --> W_SW
+    MCP_B --> W_PLG
 
     LOOP --> BUS --> DISPATCH
     DISPATCH --> SIRI_HTTP
@@ -89,45 +90,47 @@ flowchart LR
 
 ## 3. Codebase Size & Module Map
 
-### 3.1 Go Core (Production Code: 22 files, ~5,000 lines; Zero CGo)
+### 3.1 Go Core (Zero CGo, 2 Direct Dependencies)
 
 | Module Path | Responsibility |
 | :--- | :--- |
-| `cmd/tars/main.go` | Entry point, `init` & `plugin` subcommands, interactive CLI vs `--daemon` headless mode, channel-aware confirmation gate, independent `OutboundDispatcher`, graceful shutdown |
-| `internal/config/config.go` | Config loader, env overrides (`TARS_SIRI_TOKEN`, `TARS_BRIDGE_TOKEN`, `ANTHROPIC_*`), loopback & private-IP validators, `Redact` secret scrubber, minimal `SanitizedEnv` builder |
+| `cmd/tars/main.go` | Entry point, `init` / `plugin` / `backup` / `restore` subcommands, interactive CLI, `--web`, `--daemon`, channel-aware confirmation gate, independent `OutboundDispatcher`, graceful shutdown |
+| `internal/config/config.go` | Config loader, env overrides (`TARS_WEB_TOKEN`, `TARS_SIRI_TOKEN`, `TARS_BRIDGE_TOKEN`, `ANTHROPIC_*`), loopback & private-IP validators, `Redact` secret scrubber, minimal `SanitizedEnv` builder |
 | `internal/bus/bus.go` | `InboundMessage`, `OutboundMessage`, buffered dual-queue `MessageBus` |
-| `internal/core/loop.go` | `AgentLoop` outer loop: 64-shard session mutexes, concurrency semaphore (16), per-turn timeout, history sanitization, bilingual language matching, `mode: "voice"` formatting, metadata pass-through |
-| `internal/core/runner.go` | `AgentRunner` inner loop: multi-turn tool calls (`max_iterations=8`), malformed tool JSON self-correction, empty `tool_call.id` backfill, 16,000-rune tool output truncation |
-| `internal/core/router.go` | `FastPathRouter`: zero-LLM command interceptor, anti-reentrancy cooldowns, workspace-sandboxed `/ocr`, byte-SHA-256 `/ocr inbox` dedup, unified mute source-of-truth & Bridge state sync, enhanced `/briefing` & `/memory` |
+| `internal/core/loop.go` | `AgentLoop` outer loop: 64-shard session mutexes, concurrency semaphore (16), per-turn timeout, SSE streaming, history sanitization, bilingual language matching, `mode: "voice"` formatting |
+| `internal/core/runner.go` | `AgentRunner` inner loop: multi-turn tool calls (`max_iterations=8`), streaming deltas, malformed tool JSON self-correction, empty `tool_call.id` backfill, 16,000-rune output truncation |
+| `internal/core/router.go` | `FastPathRouter`: zero-LLM command interceptor (`/kb`, `/ingest`, `/briefing`, `/memory`, `/ocr`, `/tts mute`, `/mode`), anti-reentrancy cooldowns, unified mute truth source & Bridge sync |
 | `internal/core/context.go` | `ContextBuilder`: assembles `SOUL.md`, `USER.md`, `MEMORY.md` (8,000-char cap), and progressive `SKILL.md` disclosure across workspace and plugin `skills_dir` roots |
+| `internal/core/mode.go` & `guardrail.go` | Generic continuous skill mode controller (`进入/退出 <skill> 模式`, dynamic alias exit, natural goodbye) and universal `SKILL.md` guardrail engine (`tools: none`, `isolated_history`, `locked_sessions`, hot-reloading `blocklist_file`) |
+| `internal/core/ingest.go` | Unified document/image/audio ingestor with page/timestamp chunking, SHA-256 deduplication, `archive/YYYY-MM/` storage, and inbox watcher |
 | `internal/core/cron.go` | Lightweight scheduler injecting synthetic `InboundMessage`s and running periodic Go maintenance tasks (e.g., daily TLS cert expiry check) |
-| `internal/provider/openai.go` | OpenAI-compatible HTTP client (`temperature=0.2`, `reasoning_content` pass-through, tolerant `tool_calls` JSON parser) |
-| `internal/provider/codex.go` | Local `codex://local` CLI provider adapter |
-| `internal/store/sqlite.go` | Pure-Go SQLite (`modernc.org/sqlite`): `todos` (with idempotent `EnsureTodoOnce`), `ocr_docs`, `memories` + FTS5/Chinese substring search, redacted `audit_log` |
-| `internal/store/session.go` | Sliding-window JSON session store with orphan-`tool` boundary alignment |
+| `internal/provider/openai.go` | OpenAI-compatible HTTP + SSE streaming client (`temperature=0.2`, `reasoning_content` pass-through, tolerant `tool_calls` JSON parser) |
+| `internal/provider/codex.go` | Built-in reference `codex://local` CLI provider adapter |
+| `internal/store/sqlite.go`, `memory.go`, `knowledge.go` | Pure-Go SQLite WAL + FTS5 (`modernc.org/sqlite`): `todos` (with idempotent `EnsureTodoOnce`), traceable `knowledge_docs` / `doc_chunks` with CJK bigram hybrid search, `memories`, redacted `audit_log` |
+| `internal/store/backup.go` | Atomic `VACUUM INTO` online backup (`0600` `.tar.gz` + SHA-256 `manifest.json`) and traversal-safe verified restore |
+| `internal/store/session.go` | Sliding-window JSON session store with orphan-`tool` boundary alignment and session listing |
 | `internal/tools/registry.go` | `Tool` interface, JSON Schema validation, context-carrying confirmation gate (`SessionKeyFromContext`), timing & audit logging |
-| `internal/tools/builtins.go` | `os.Root`-confined `read_file`/`write_file`, `todo_*`, `save_ocr_doc`, `remember_fact`/`recall_memory`/`forget_memory` (auto-synced to `MEMORY.md`), local time & weather |
-| `internal/tools/weather.go` | Local host clock and keyless live weather lookup |
+| `internal/tools/builtins.go` | `os.Root`-confined `read_file`/`write_file`, `get_current_time`, `todo_*`, `remember_fact`/`recall_memory`/`forget_memory` (auto-synced to `MEMORY.md`), `search_knowledge`/`list_knowledge_docs`/`ingest_note` |
+| `internal/web/` | Embedded responsive PWA Web Console (`go:embed`, zero Node runtime): SSE streaming, Stop Generation / Stop Audio, multi-session switcher, inline `<audio>` timestamp jump, doc reindex/delete, backup trigger, live `tars-agent` privacy status & custom PII sync, native TLS 1.2+ |
 | `internal/mcp/bridge.go` | Official Go `modelcontextprotocol/go-sdk` client supporting on-demand `stdio`, persistent `stdio`/`Streamable HTTP` with automatic reconnect, and `SanitizedEnv` secret isolation |
 | `internal/plugin/plugin.go` | Declarative out-of-process plugin discovery (`~/.tars/plugins/*/plugin.json`), path confinement validation, enable/disable persistence, and `doctor` diagnostics |
-| `internal/channel/base.go` | Base external channel contract and fail-closed `allowFrom` allowlist |
-| `internal/channel/cli.go` | Interactive terminal channel with single-reader confirmation handling and toggleable auto-speak |
-| `internal/channel/voice.go` | Isolated voice-listener subprocess bridge with `SanitizedEnv` and half-duplex `Pause()`/`Resume()` during TTS playback |
+| `internal/channel/base.go`, `cli.go`, `voice.go` | Channel contract, fail-closed `allowFrom`, interactive CLI, and half-duplex wake-word voice bridge |
 | `internal/channel/bridge_http.go` | Protocol-agnostic loopback smart-home ingress (`POST /internal/bridge/trigger`, `GET /internal/bridge/state`) and async reverse state push |
 | `internal/channel/siri_http.go` | Pure stdlib Siri / Apple Shortcuts HTTPS server (`POST /v1/ask`), native TLS 1.2+, 30-day idempotent cert expiry check, 30s sync wait + lossless async fallback, `lang` auto-detection, redacted access logs |
 
-### 3.2 Isolated Python Workers & User-Space Scripts
+### 3.2 Isolated Python Workers, Example Plugins & User-Space Scripts
 
 | File Path | Responsibility |
 | :--- | :--- |
-| `workers/ocr_mcp.py` | RapidOCR MCP v2 server (on-demand `stdio`, supports `--dry-run` / missing-weight diagnostics) |
-| `workers/tts_mcp.py` | Dual-engine offline TTS MCP server: English `kokoro-onnx` (`af_heart`), Chinese `sherpa-onnx` (`matcha-icefall-zh-en` + `vocos-16khz-univ`) with local playback |
-| `workers/stt_mcp.py` | `sherpa-onnx` SenseVoice transcription + `wake_words` KWS MCP server |
-| `workers/voice_listener.py` | Dual-KWS streaming wake listener (Chinese `wenetspeech-3.3M` + English `gigaspeech-3.3M` strict `hey + (tars\|tarz\|trs\|ts\|t)`), adaptive energy VAD + 400ms pre-roll |
-| `workers/mock_switch_mcp.py` | Simulated smart-switch MCP server (`switch_list`, `switch_get`, `switch_set`) supporting `stdio` and `streamable-http` |
+| `workers/ocr_mcp.py` | Table-aware PyMuPDF PDF + RapidOCR scanned fallback + stdlib DOCX MCP server (`stdio` on-demand) |
+| `workers/tts_mcp.py` | Dual-engine offline TTS MCP server (`kokoro-onnx` EN + `sherpa-onnx` ZH) with cross-process `flock` single-channel playback lock and `tts_stop` |
+| `workers/stt_mcp.py` | `sherpa-onnx` SenseVoice transcription + long-audio `[MM:SS-MM:SS]` timestamped segmentation (`stt_transcribe_long`) |
+| `workers/voice_listener.py` | Dual-KWS streaming wake listener (`wenetspeech-3.3M` + `gigaspeech-3.3M`), continuous mode, adaptive energy VAD + 400ms pre-roll |
 | `workers/homekit_hap.py` | Reference `HAP-python >= 6.0.1` Bridge worker exposing `TARS Bridge` + 3 fixed-`aid` switches, strong PIN validation, explicit `bind_ip`, and `AsyncZeroconf(interfaces=[bind_ip])` |
+| `workers/openai_cli_shim.py` | Zero-dependency OpenAI-compatible HTTP shim wrapping local AI CLIs (`codex`, `claude`, `gemini`, `kiro`, `custom`, `mock`) |
 | `workers/download_models.py` | One-command downloader for local ONNX voice weights into `~/.tars/models/` |
-| `scripts/tars-ctl.sh` | Zero-system-pollution user-space lifecycle script (`up`, `down`, `restart`, `status`, `logs`) |
+| `examples/plugins/weather/` & `examples/plugins/mock_switch/` | Reference declarative MCP plugins (`plugin.json` + Python MCP servers) demonstrating out-of-process extension |
+| `scripts/tars-kit.sh` & `scripts/tars-ctl.sh` | Zero-system-pollution user-space lifecycle and ARM64 cross-compile packaging scripts |
 
 ---
 

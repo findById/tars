@@ -13,48 +13,48 @@ func TestHybridKnowledgeSearchCJKBigramAndMultiTermRanking(t *testing.T) {
 	defer db.Close()
 
 	_, err = db.UpsertKnowledgeDoc(KnowledgeDoc{
-		Title:       "房屋租赁合同.pdf",
-		ArchivePath: "archive/2026-12/房屋租赁合同.pdf",
+		Title:       "产品维护手册.pdf",
+		ArchivePath: "archive/2026-12/产品维护手册.pdf",
 		DocType:     "pdf",
-		DocHash:     "hash-lease",
-		Summary:     "租赁合同",
+		DocHash:     "hash-manual",
+		Summary:     "设备维护手册",
 	}, []DocChunk{
-		{ChunkIndex: 1, Locator: "page 1", Content: "第一条：月租金为 8000 元，押一付三。"},
-		{ChunkIndex: 2, Locator: "page 2", Content: "第五条：若乙方逾期支付租金超过 15 日，需按月租金 20% 支付违约金并赔偿相应损失。"},
+		{ChunkIndex: 1, Locator: "page 1", Content: "第一章：常规巡检周期为每 30 天一次。"},
+		{ChunkIndex: 2, Locator: "page 2", Content: "第五章：若系统触发散热告警超过 15 分钟，需检查风扇转速并清理滤网。"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	_, err = db.UpsertKnowledgeDoc(KnowledgeDoc{
-		Title:       "新概念 3A词汇U7-U9.pdf",
-		ArchivePath: "archive/2026-12/新概念 3A词汇U7-U9.pdf",
+		Title:       "系统术语表 V2.pdf",
+		ArchivePath: "archive/2026-12/系统术语表 V2.pdf",
 		DocType:     "pdf",
-		DocHash:     "hash-3a",
-		Summary:     "Unit 7-9 单词表",
+		DocHash:     "hash-glossary",
+		Summary:     "中英文术语对照表",
 	}, []DocChunk{
-		{ChunkIndex: 1, Locator: "page 1", Content: "| Speakers' Corner | 演讲角 | scarf | 围巾，头巾 |"},
-		{ChunkIndex: 2, Locator: "page 2", Content: "| amazing | 令人称奇的 | stone | 石头 |"},
+		{ChunkIndex: 1, Locator: "page 1", Content: "| Circuit Breaker | 熔断器 | Failover | 故障转移 |"},
+		{ChunkIndex: 2, Locator: "page 2", Content: "| Snapshot | 快照 | Checksum | 校验和 |"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Fuzzy CJK phrase: "违约责任" shares bigram "违约" with "违约金" and should recall page 2!
-	hits, err := db.SearchKnowledge("违约责任", 5)
+	// Fuzzy CJK phrase: "散热处理" shares bigram "散热" with "散热告警" and should recall page 2!
+	hits, err := db.SearchKnowledge("散热处理", 5)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hits) == 0 || hits[0].Locator != "page 2" || hits[0].Title != "房屋租赁合同.pdf" {
-		t.Fatalf("expected fuzzy hit on 房屋租赁合同.pdf page 2, got %+v", hits)
+	if len(hits) == 0 || hits[0].Locator != "page 2" || hits[0].Title != "产品维护手册.pdf" {
+		t.Fatalf("expected fuzzy hit on 产品维护手册.pdf page 2, got %+v", hits)
 	}
 
-	// Mixed English + Chinese query with slightly different wording ("3A单词 演讲角") recalls page 1 first!
-	hits2, err := db.SearchKnowledge("3A单词 演讲角", 5)
+	// Mixed English + Chinese query with slightly different wording ("V2术语 熔断器") recalls page 1 first!
+	hits2, err := db.SearchKnowledge("V2术语 熔断器", 5)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hits2) == 0 || hits2[0].Title != "新概念 3A词汇U7-U9.pdf" || hits2[0].Locator != "page 1" {
-		t.Fatalf("expected ranked hit on 3A page 1, got %+v", hits2)
+	if len(hits2) == 0 || hits2[0].Title != "系统术语表 V2.pdf" || hits2[0].Locator != "page 1" {
+		t.Fatalf("expected ranked hit on glossary page 1, got %+v", hits2)
 	}
 }

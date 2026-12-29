@@ -45,15 +45,16 @@ flowchart LR
     end
 
     subgraph Storage["双轨持久化 (~/.tars)"]
-        SQLITE["SQLite (modernc.org/sqlite)<br/>todos · ocr_docs · memories(FTS5) · audit_log"]
-        WS["Workspace 软记忆 (os.Root)<br/>SOUL.md · USER.md · MEMORY.md<br/>skills/*/SKILL.md · sessions/*.json"]
+        SQLITE["SQLite WAL + FTS5 (modernc.org/sqlite)<br/>todos · knowledge_docs/chunks · memories · audit_log"]
+        WS["Workspace 软记忆 (os.Root)<br/>SOUL.md · USER.md · MEMORY.md<br/>skills/*/SKILL.md · archive/ · sessions/*.json"]
     end
 
-    subgraph Workers["隔离 Python (uv) Workers"]
-        W_OCR["ocr_mcp.py (stdio 按需)<br/>RapidOCR"]
-        W_TTS["tts_mcp.py (stdio 常驻)<br/>英 Kokoro + 中 Matcha/Vocos"]
-        W_STT["stt_mcp.py (stdio/HTTP)<br/>SenseVoice + KWS"]
-        W_SW["mock_switch_mcp.py (HTTP)<br/>模拟开关 / 未来 ha_mcp.py"]
+    subgraph Workers["隔离 Python (uv) Workers / 声明式插件"]
+        W_OCR["ocr_mcp.py (stdio 按需)<br/>PyMuPDF 表格 + RapidOCR + DOCX"]
+        W_TTS["tts_mcp.py (stdio 常驻)<br/>英 Kokoro + 中 Matcha/Vocos + flock/tts_stop"]
+        W_STT["stt_mcp.py (stdio/HTTP)<br/>SenseVoice + 长音频时间戳分段"]
+        W_SHIM["openai_cli_shim.py (可选)<br/>本地 CLI 转 OpenAI 适配器"]
+        W_PLG["examples/plugins/* (weather, mock_switch)<br/>声明式 ~/.tars/plugins/*"]
     end
 
     LLM["OpenAI 兼容 LLM 端点<br/>DeepSeek / MLX / Ollama / codex://local"]
@@ -78,7 +79,7 @@ flowchart LR
     MCP_B --> W_OCR
     MCP_B --> W_TTS
     MCP_B --> W_STT
-    MCP_B --> W_SW
+    MCP_B --> W_PLG
 
     LOOP --> BUS --> DISPATCH
     DISPATCH --> SIRI_HTTP
@@ -89,44 +90,47 @@ flowchart LR
 
 ## 3. 代码规模与模块地图
 
-### 3.1 Go 主核（生产代码 21 文件，约 4,853 行；零 CGo）
+### 3.1 Go 主核（零 CGo，仅 2 个直接外部依赖）
 
-| 模块路径 | 行数 | 职责说明 |
-| :--- | ---: | :--- |
-| `cmd/tars/main.go` | 318 | 入口、CLI 与 `--daemon` 无头模式切换、通道感知确认门禁、独立 `OutboundDispatcher`、优雅退出 |
-| `internal/config/config.go` | 365 | 配置加载、环境变量覆盖（`TARS_SIRI_TOKEN` / `TARS_BRIDGE_TOKEN` / `ANTHROPIC_*`）、回环与内网 IP 安全校验、密钥脱敏 `Redact` |
-| `internal/bus/bus.go` | 64 | `InboundMessage` / `OutboundMessage` / 带缓冲异步双队列 `MessageBus` |
-| `internal/core/loop.go` | 251 | `AgentLoop` 外循环：按 `session_key` 分片互斥锁、会话历史清洗、中英文双向语言对齐、`mode: "voice"` 口语约束、元数据透传 |
-| `internal/core/runner.go` | 112 | `AgentRunner` 内循环：单轮多步推理（默认 `max_iterations=8`）、畸形 tool JSON 转 `tool error` 自纠 |
-| `internal/core/router.go` | 521 | `FastPathRouter`：零 LLM 确定性命令拦截、防重入节流冷却、统一静音真相源与 Bridge 异步推送、增强 `/briefing` 与 `/memory` |
-| `internal/core/context.go` | 145 | `ContextBuilder`：拼装 `SOUL.md` / `USER.md` / `MEMORY.md`（8,000 字符上限）与 `SKILL.md` 渐进式披露 |
-| `internal/core/cron.go` | 93 | 轻量定时调度：支持 Cron 表达式向 `Inbound` 投递合成消息，以及每日周期任务（如 TLS 证书过期检测） |
-| `internal/provider/openai.go` | 191 | OpenAI 兼容 HTTP 客户端（默认 `temperature=0.2`、`reasoning_content` 兼容、畸形 `tool_calls` 容错解析） |
-| `internal/provider/codex.go` | 178 | 本地 `codex://local` CLI Provider 适配 |
-| `internal/store/sqlite.go` | 450 | 纯 Go SQLite（`modernc.org/sqlite`）：`todos`（含 `EnsureTodoOnce` 幂等写入）、`ocr_docs`、`memories` + FTS5/中文子串检索、`audit_log` 脱敏审计 |
-| `internal/store/session.go` | 85 | JSON 会话滑动窗口持久化，自动对齐截断点避免产生孤立 `role: "tool"` 消息 |
-| `internal/tools/registry.go` | 201 | `Tool` 接口、JSON Schema 基础校验、携带 `sessionKey` 上下文的确认门禁、耗时与审计记录 |
-| `internal/tools/builtins.go` | 430 | `os.Root` 沙箱 `read_file`/`write_file`、`todo_*`、`save_ocr_doc`、`remember_fact`/`recall_memory`/`forget_memory`（自动同步 `MEMORY.md`）、时间与天气 |
-| `internal/tools/weather.go` | 194 | 本地实时时钟与轻量免 Key 天气查询 |
-| `internal/mcp/bridge.go` | 195 | Go 官方 `modelcontextprotocol/go-sdk` 客户端：支持 `stdio`（按需启停）与 `Streamable HTTP`（常驻）挂载进 `tools.Registry` |
-| `internal/channel/base.go` | 41 | 通用外部通道接口与 fail-closed `allowFrom` 白名单校验 |
-| `internal/channel/cli.go` | 185 | 终端交互通道、单 reader 避免确认死锁、可切换自动语音播报 |
-| `internal/channel/voice.go` | 130 | 本地语音监听子进程管理与半双工暂停/恢复（播报时防回声自唤醒） |
-| `internal/channel/bridge_http.go` | 344 | 协议无关智能家居回环桥接通道（`POST /internal/bridge/trigger`、`GET /internal/bridge/state`、异步反向推送） |
-| `internal/channel/siri_http.go` | 460 | Siri / Apple Shortcuts HTTPS 通道（`POST /v1/ask`、TLS 1.2+、证书 30 天过期检测、30s 同步+无损转后台、`lang` 自动识别、脱敏访问日志） |
+| 模块路径 | 职责说明 |
+| :--- | :--- |
+| `cmd/tars/main.go` | 入口、`init` / `plugin` / `backup` / `restore` 子命令、CLI / `--web` / `--daemon` 模式切换、通道感知确认门禁、独立 `OutboundDispatcher`、优雅退出 |
+| `internal/config/config.go` | 配置加载、环境变量覆盖（`TARS_WEB_TOKEN` / `TARS_SIRI_TOKEN` / `TARS_BRIDGE_TOKEN` / `ANTHROPIC_*`）、回环与内网 IP 安全校验、密钥脱敏 `Redact` 与 `SanitizedEnv` |
+| `internal/bus/bus.go` | `InboundMessage` / `OutboundMessage` / 带缓冲异步双队列 `MessageBus` |
+| `internal/core/loop.go` | `AgentLoop` 外循环：64 分片会话互斥锁、并发上限、SSE 流式分发、会话历史清洗、中英文双向语言对齐、`mode: "voice"` 口语约束、元数据透传 |
+| `internal/core/runner.go` | `AgentRunner` 内循环：单轮多步推理（`max_iterations=8`）、流式增量输出、畸形 tool JSON 自纠、空 `tool_call.id` 回填与输出截断 |
+| `internal/core/router.go` | `FastPathRouter`：零 LLM 确定性命令拦截（`/kb`、`/ingest`、`/briefing`、`/memory`、`/ocr`、`/tts mute`、`/mode`）、防重入节流冷却、统一静音真相源与 Bridge 异步推送 |
+| `internal/core/context.go` | `ContextBuilder`：拼装 `SOUL.md` / `USER.md` / `MEMORY.md`（8,000 字符上限）与 `SKILL.md` 渐进式披露 |
+| `internal/core/mode.go` & `guardrail.go` | 通用持续技能模式控制器（`进入/退出 <skill> 模式`、按技能别名动态退出、自然告别）及通用 `SKILL.md` 护栏引擎（`tools: none`、`isolated_history`、`locked_sessions`、热更新 `blocklist_file`） |
+| `internal/core/ingest.go` | 统一文档/图片/长音频入库流水线：页码/时间戳切片、SHA-256 去重、`archive/YYYY-MM/` 归档与 `inbox/` 自动监听 |
+| `internal/core/cron.go` | 轻量定时调度：支持周期消息投递及每日维护任务（如 TLS 证书 30 天过期提醒） |
+| `internal/provider/openai.go` | OpenAI 兼容 HTTP 与 SSE 流式客户端（`temperature=0.2`、`reasoning_content` 兼容、畸形 `tool_calls` 容错解析） |
+| `internal/provider/codex.go` | 内置参考 `codex://local` CLI Provider 适配 |
+| `internal/store/sqlite.go`、`memory.go`、`knowledge.go` | 纯 Go SQLite WAL + FTS5（`modernc.org/sqlite`）：`todos`（含 `EnsureTodoOnce`）、可溯源 `knowledge_docs` / `doc_chunks` 与中英文 Bigram 混合检索、`memories`、脱敏 `audit_log` |
+| `internal/store/backup.go` | SQLite `VACUUM INTO` 原子在线热备（`0600` `.tar.gz` + SHA-256 `manifest.json`）与防路径穿越校验恢复 |
+| `internal/store/session.go` | JSON 会话滑动窗口持久化与会话列表，自动对齐截断点避免孤立 `role: "tool"` 消息 |
+| `internal/tools/registry.go` | `Tool` 接口、JSON Schema 基础校验、携带 `sessionKey` 上下文的确认门禁、耗时与审计记录 |
+| `internal/tools/builtins.go` | `os.Root` 沙箱 `read_file`/`write_file`、`get_current_time`、`todo_*`、`remember_fact`/`recall_memory`/`forget_memory`、`search_knowledge`/`list_knowledge_docs`/`ingest_note` |
+| `internal/web/` | 嵌入式响应式 PWA 控制台（`go:embed`，零 Node 运行时）：SSE 流式对话、打断生成/打断播报、多会话切换、音频内嵌播放与 `[MM:SS]` 跳转、文档重解析/删除、一键热备、`tars-agent` 隐私状态与自定义 PII 实时同步、原生 TLS 1.2+ |
+| `internal/mcp/bridge.go` | Go 官方 `modelcontextprotocol/go-sdk` 客户端：支持 `stdio`（按需/常驻）与 `Streamable HTTP` 自动重连及 `SanitizedEnv` 密钥隔离 |
+| `internal/plugin/plugin.go` | 声明式进程外插件发现（`~/.tars/plugins/*/plugin.json`）、路径沙箱校验、启停持久化与 `doctor` 诊断 |
+| `internal/channel/base.go`、`cli.go`、`voice.go` | 通道契约、fail-closed `allowFrom`、交互终端与半双工唤醒语音监听桥接 |
+| `internal/channel/bridge_http.go` | 协议无关智能家居回环桥接通道（`POST /internal/bridge/trigger`、`GET /internal/bridge/state`、异步反向推送） |
+| `internal/channel/siri_http.go` | Siri / Apple Shortcuts HTTPS 通道（`POST /v1/ask`、TLS 1.2+、证书 30 天过期检测、30s 同步+无损转后台、`lang` 自动识别、脱敏访问日志） |
 
-### 3.2 隔离 Python Workers 与运维脚本（约 2,130 行）
+### 3.2 隔离 Python Workers、参考插件与运维脚本
 
-| 文件路径 | 行数 | 职责说明 |
-| :--- | ---: | :--- |
-| `workers/ocr_mcp.py` | 114 | RapidOCR MCP v2 Server（`stdio` 按需拉起，支持无权重诊断/dry-run） |
-| `workers/tts_mcp.py` | 284 | 双引擎离线 TTS MCP Server：英文 `kokoro-onnx`（`af_heart`）、中文 `sherpa-onnx`（`matcha-icefall-zh-en` + `vocos-16khz-univ`），支持本机播放 |
-| `workers/stt_mcp.py` | 274 | `sherpa-onnx` SenseVoice 转写 + `wake_words` KWS MCP Server |
-| `workers/voice_listener.py` | 444 | 双语流式唤醒监听（中文 `wenetspeech-3.3M` + 英文 `gigaspeech-3.3M` 严格匹配 `hey + (tars\|tarz\|trs\|ts\|t)`）、自适应能量 VAD + 400ms 预录 |
-| `workers/mock_switch_mcp.py` | 159 | 模拟智能开关 MCP Server（`switch_list` / `switch_get` / `switch_set`，持久化 `~/.tars/runtime/mock_switches.json`），支持 `stdio` 与 `streamable-http` |
-| `workers/homekit_hap.py` | 474 | `HAP-python >= 6.0.1` 参考桥接 Worker：暴露 `TARS Bridge` + 3 个固定 `aid` 开关，严格强 PIN 校验、显式 `bind_ip` 与 `AsyncZeroconf(interfaces=[bind_ip])` |
-| `workers/download_models.py` | 116 | 本地 ONNX 语音模型一键下载至 `~/.tars/models/` |
-| `scripts/tars-ctl.sh` | 265 | 零系统污染的用户态全栈启停脚本（`up` / `down` / `restart` / `status` / `logs`） |
+| 文件路径 | 职责说明 |
+| :--- | :--- |
+| `workers/ocr_mcp.py` | 表格感知 PyMuPDF PDF + RapidOCR 扫描兜底 + 标准库 DOCX MCP Server（`stdio` 按需拉起） |
+| `workers/tts_mcp.py` | 双引擎离线 TTS MCP Server（英文 `kokoro-onnx` + 中文 `sherpa-onnx`），跨进程 `flock` 单通道播报锁与 `tts_stop` |
+| `workers/stt_mcp.py` | `sherpa-onnx` SenseVoice 转写 + 长音频 `[MM:SS-MM:SS]` 时间轴分段（`stt_transcribe_long`） |
+| `workers/voice_listener.py` | 双语流式唤醒监听（`wenetspeech-3.3M` + `gigaspeech-3.3M`）、持续模式、自适应能量 VAD + 400ms 预录 |
+| `workers/homekit_hap.py` | `HAP-python >= 6.0.1` 参考桥接 Worker：暴露 `TARS Bridge` + 3 个固定 `aid` 开关，严格强 PIN 校验、显式 `bind_ip` 与 `AsyncZeroconf(interfaces=[bind_ip])` |
+| `workers/openai_cli_shim.py` | 零依赖 OpenAI 兼容 HTTP 适配层，可将本地 CLI（`codex` / `claude` / `gemini` / `kiro` / `custom` / `mock`）封装为标准端点 |
+| `workers/download_models.py` | 本地 ONNX 语音模型一键下载至 `~/.tars/models/` |
+| `examples/plugins/weather/` & `examples/plugins/mock_switch/` | 声明式进程外 MCP 插件参考实现（`plugin.json` + Python MCP Server） |
+| `scripts/tars-kit.sh` & `scripts/tars-ctl.sh` | 零系统污染的用户态全栈启停与 ARM64 静态交叉打包脚本 |
 
 ---
 

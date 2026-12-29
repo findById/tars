@@ -46,8 +46,8 @@ func TestIngestTextAndSearchTraceableChunks(t *testing.T) {
 	if err := os.MkdirAll(inboxDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	docPath := filepath.Join(inboxDir, "lease_2026.md")
-	content := "房屋租赁合同\n\n第一条：押金为人民币 12000 元，退租后 15 日内无息退还。\n\n第二条：若甲方提前解约，需支付双倍违约金。"
+	docPath := filepath.Join(inboxDir, "project_plan_2026.md")
+	content := "项目交付说明\n\n第一部分：预算上限为 12000 元，验收后 15 日内结清。\n\n第二部分：若延期交付，需提前三天书面说明原因。"
 	if err := os.WriteFile(docPath, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -65,14 +65,14 @@ func TestIngestTextAndSearchTraceableChunks(t *testing.T) {
 	}
 
 	// Verify Chinese substring search returns traceable locator.
-	hits, err := db.SearchKnowledge("双倍违约金", 5)
+	hits, err := db.SearchKnowledge("延期交付", 5)
 	if err != nil {
 		t.Fatalf("search knowledge: %v", err)
 	}
 	if len(hits) == 0 {
 		t.Fatalf("expected at least 1 knowledge hit")
 	}
-	if hits[0].Title != "lease_2026.md" || hits[0].Locator == "" || !strings.HasPrefix(hits[0].ArchivePath, "archive/") {
+	if hits[0].Title != "project_plan_2026.md" || hits[0].Locator == "" || !strings.HasPrefix(hits[0].ArchivePath, "archive/") {
 		t.Fatalf("unexpected hit metadata: %+v", hits[0])
 	}
 
@@ -83,12 +83,12 @@ func TestIngestTextAndSearchTraceableChunks(t *testing.T) {
 	router.SetIngestor(ing)
 
 	reply, handled, err := router.TryHandle(context.Background(), bus.InboundMessage{
-		Channel: "cli", ChatID: "local", Text: "/kb 押金",
+		Channel: "cli", ChatID: "local", Text: "/kb 预算上限",
 	})
 	if err != nil || !handled {
 		t.Fatalf("expected /kb to be handled, err=%v", err)
 	}
-	if !strings.Contains(reply, "lease_2026.md") || !strings.Contains(reply, "12000") {
+	if !strings.Contains(reply, "project_plan_2026.md") || !strings.Contains(reply, "12000") {
 		t.Fatalf("unexpected /kb reply: %s", reply)
 	}
 
@@ -96,7 +96,7 @@ func TestIngestTextAndSearchTraceableChunks(t *testing.T) {
 	if err := os.WriteFile(docPath, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	res, err := ing.IngestFile(context.Background(), "cli:test", filepath.Join("inbox", "lease_2026.md"), true)
+	res, err := ing.IngestFile(context.Background(), "cli:test", filepath.Join("inbox", "project_plan_2026.md"), true)
 	if err != nil {
 		t.Fatalf("re-ingest: %v", err)
 	}

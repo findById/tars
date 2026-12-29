@@ -183,7 +183,7 @@ mkcert -CAROOT
 ## 7. 对接智能家居桥接（Apple Home / 未来 Matter / Home Assistant）
 
 ### 7.1 模拟开关端到端体验
-在 `config.json` 的 `mcp_servers` 中挂载 `workers/mock_switch_mcp.py`（支持 `stdio` 按需或 `Streamable HTTP` 常驻 `127.0.0.1:8766/mcp`，默认提供「客厅灯」与「书房台灯」，状态持久化在 `~/.tars/runtime/mock_switches.json`），设置 `"requires_confirm": false` 后即可直接通过语音或 Siri 控制开/关灯。
+可将参考插件 [`examples/plugins/mock_switch/`](../examples/plugins/mock_switch/) 拷入 `~/.tars/plugins/mock_switch/`（或在 `config.json` 的 `mcp_servers` 中挂载 `examples/plugins/mock_switch/mock_switch_mcp.py`，支持 `stdio` 按需或 `Streamable HTTP` 常驻 `127.0.0.1:8766/mcp`，默认提供模拟开关并持久化状态在 `~/.tars/runtime/mock_switches.json`），即可通过语音或 Siri 测试端到端设备控制。
 
 ### 7.2 启用 Apple Home（HomeKit Bridge）
 1. 在 `~/.tars/config.json` 中启用 `bridge` 并填写 `bridge.workers.homekit`（必须指定真实局域网 `bind_ip` 与符合规则的 8 位强配对 PIN，格式 `XXX-XX-XXX`，参考 [config.example.json](../config.example.json)）。

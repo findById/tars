@@ -157,7 +157,7 @@ cmd_package_arm64() {
   fi
 
   rm -rf "${stage_dir}"
-  mkdir -p "${stage_dir}/bin" "${stage_dir}/scripts" "${stage_dir}/workers" "${stage_dir}/skills"
+  mkdir -p "${stage_dir}/bin" "${stage_dir}/scripts" "${stage_dir}/workers"
   cp "${TARS_DIR}/bin/tars-linux-arm64" "${stage_dir}/bin/"
   if [[ -f "${AGENT_DIR}/bin/tars-agent-linux-arm64" ]]; then
     cp "${AGENT_DIR}/bin/tars-agent-linux-arm64" "${stage_dir}/bin/"
@@ -169,9 +169,6 @@ cmd_package_arm64() {
   cp "${TARS_DIR}/deploy/kit/README-KIT.md" "${stage_dir}/README.md"
   cp "${TARS_DIR}/workers/pyproject.toml" "${stage_dir}/workers/"
   cp "${TARS_DIR}/workers/"*.py "${stage_dir}/workers/"
-  if [[ -d "${TARS_DIR}/examples/skills" ]]; then
-    cp -R "${TARS_DIR}/examples/skills/"* "${stage_dir}/skills/"
-  fi
   if [[ -d "${TARS_DIR}/examples/plugins" ]]; then
     mkdir -p "${stage_dir}/plugins"
     cp -R "${TARS_DIR}/examples/plugins/"* "${stage_dir}/plugins/"

@@ -46,14 +46,18 @@ DEFAULT_EN_KWS = [
     "▁HE Y ▁T AR Z @hey_tars",
 ]
 
-# Strict English wake: must start with "hey" + (tars | tarz | trs | ts | t).
+# Strict English wake: must start with "hey"/"嘿" + (tars | tarz | trs | ts | t),
+# plus "he" + (tars | tarz | trs | ts) for clipped ASR like "he,ts,..." without matching bare "he t...".
 EN_WAKE_PATTERNS = [
-    r"hey[\s,，、]+(?:tars|tarz|trs|ts|t)\b",
+    r"(?:hey|嘿)[\s,，、]*(?:tars|tarz|trs|ts|t)(?![a-zA-Z])",
+    r"\bhe[\s,，、]+(?:tars|tarz|trs|ts)(?![a-zA-Z])",
 ]
 
 ZH_WAKE_PATTERNS = [
-    r"(?:你好|嘿)?(?:塔尔斯|塔尔兹|塔斯|塔思)",
+    r"(?:你好|嘿)?(?:塔尔斯|塔尔兹|塔斯|塔思|ter尔斯)",
 ]
+
+FILLER_NOISE = {"哎", "嗯", "啊", "哦", "呃", "呵", "哈", "oh", "uh", "um", "hm", "hmm", "ah", "eh", "yeah", "yep", "a", "i"}
 
 
 def emit(payload: dict[str, Any]) -> None:
@@ -236,12 +240,31 @@ def run_test_wav(wav_path: Path, recognizer: Any, spotters: list[Any], wake_word
         emit({"event": "no_wake", "raw_transcript": text})
 
 
-def run_mic_loop(recognizer: Any, spotters: list[Any], wake_words: list[str], kws_threshold: float, base_vad_rms: float) -> None:
+def run_mic_loop(
+    recognizer: Any,
+    spotters: list[Any],
+    wake_words: list[str],
+    kws_threshold: float,
+    base_vad_rms: float,
+    follow_up_sec: float = 10.0,
+) -> None:
     import sounddevice as sd  # type: ignore[import-not-found]
 
     audio_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=128)
     paused = threading.Event()
+    continuous = threading.Event()
+    awaiting_reply = threading.Event()
+    suppress_next_followup = threading.Event()
+    awaiting_since = [0.0]
+    follow_up_until = [0.0]
     stop_ev = threading.Event()
+
+    def drain_audio_q() -> None:
+        while not audio_q.empty():
+            try:
+                audio_q.get_nowait()
+            except queue.Empty:
+                break
 
     def stdin_control() -> None:
         for line in sys.stdin:
@@ -250,12 +273,33 @@ def run_mic_loop(recognizer: Any, spotters: list[Any], wake_words: list[str], kw
                 paused.set()
             elif cmd == "resume":
                 time.sleep(0.35)
-                while not audio_q.empty():
-                    try:
-                        audio_q.get_nowait()
-                    except queue.Empty:
-                        break
+                drain_audio_q()
+                awaiting_reply.clear()
                 paused.clear()
+                if suppress_next_followup.is_set():
+                    suppress_next_followup.clear()
+                    follow_up_until[0] = 0.0
+                elif not continuous.is_set() and follow_up_sec > 0:
+                    follow_up_until[0] = time.monotonic() + follow_up_sec
+                    emit({"event": "followup_start", "seconds": round(follow_up_sec, 1)})
+            elif cmd == "continuous_on":
+                continuous.set()
+                suppress_next_followup.clear()
+                follow_up_until[0] = 0.0
+                drain_audio_q()
+                emit({"event": "mode", "continuous": True})
+            elif cmd == "continuous_off":
+                continuous.clear()
+                awaiting_reply.clear()
+                follow_up_until[0] = 0.0
+                drain_audio_q()
+                emit({"event": "mode", "continuous": False})
+            elif cmd == "end_session":
+                continuous.clear()
+                follow_up_until[0] = 0.0
+                suppress_next_followup.set()
+                drain_audio_q()
+                emit({"event": "session_ended"})
             elif cmd in {"quit", "stop"}:
                 stop_ev.set()
                 break
@@ -263,7 +307,7 @@ def run_mic_loop(recognizer: Any, spotters: list[Any], wake_words: list[str], kw
     threading.Thread(target=stdin_control, daemon=True).start()
 
     def callback(indata: np.ndarray, _frames: int, _time_info: Any, _status: Any) -> None:
-        if paused.is_set():
+        if paused.is_set() or awaiting_reply.is_set():
             return
         try:
             audio_q.put_nowait(indata[:, 0].copy())
@@ -300,7 +344,11 @@ def run_mic_loop(recognizer: Any, spotters: list[Any], wake_words: list[str], kw
         })
 
         while not stop_ev.is_set():
-            if paused.is_set():
+            if awaiting_reply.is_set() and (time.monotonic() - awaiting_since[0]) > 35.0:
+                awaiting_reply.clear()
+                drain_audio_q()
+
+            if paused.is_set() or awaiting_reply.is_set():
                 for sp, ks in kstreams:
                     sp.reset_stream(ks)
                 utterance.clear()
@@ -319,6 +367,50 @@ def run_mic_loop(recognizer: Any, spotters: list[Any], wake_words: list[str], kw
 
             rms = float(np.sqrt(np.mean(chunk * chunk)))
             is_speech = rms >= vad_rms
+
+            # Expire short Follow-Up window back to wake-word IDLE when user stays quiet.
+            if not continuous.is_set() and follow_up_until[0] > 0 and not speech_started:
+                if time.monotonic() >= follow_up_until[0]:
+                    follow_up_until[0] = 0.0
+                    pre_roll.clear()
+                    emit({"event": "followup_timeout"})
+
+            # Open-mic listening: either persistent Continuous Mode (Tutor/Skill) or Siri-style short Follow-Up window.
+            in_continuous = continuous.is_set()
+            in_follow_up = (not in_continuous) and (follow_up_until[0] > 0)
+            if in_continuous or in_follow_up:
+                if is_speech:
+                    if not speech_started:
+                        utterance.extend(pre_roll)
+                        pre_roll.clear()
+                        speech_started = True
+                    silence_chunks = 0
+                    utterance.append(chunk)
+                elif speech_started:
+                    utterance.append(chunk)
+                    silence_chunks += 1
+                else:
+                    pre_roll.append(chunk)
+
+                if speech_started and (silence_chunks >= 10 or len(utterance) >= 150):
+                    pcm = np.concatenate(utterance)
+                    utterance.clear()
+                    pre_roll.clear()
+                    speech_started = False
+                    silence_chunks = 0
+                    text = transcribe(recognizer, pcm)
+                    _, stripped = extract_wake_command(text, wake_words)
+                    final_cmd = (stripped or text).strip()
+                    clean_tok = final_cmd.strip(" .,，。！？!?:：").lower()
+                    has_meaningful = bool(re.search(r"[\u4e00-\u9fff]|[A-Za-z]{2,}", final_cmd))
+                    if in_follow_up and (len(pcm) < int(SAMPLE_RATE * 0.35) or clean_tok in FILLER_NOISE):
+                        has_meaningful = False
+                    if has_meaningful:
+                        follow_up_until[0] = 0.0
+                        awaiting_since[0] = time.monotonic()
+                        awaiting_reply.set()
+                        emit({"event": "command", "text": final_cmd})
+                continue
 
             if mode == "idle":
                 for sp, ks in kstreams:
@@ -359,6 +451,8 @@ def run_mic_loop(recognizer: Any, spotters: list[Any], wake_words: list[str], kw
                             # if acoustic KWS hit on a longer utterance where ASR mangled "TARS", still dispatch!
                             final_cmd = cmd_text if matched else (text if (len(text.split()) >= 3 or len(text) >= 8) else "")
                             if final_cmd:
+                                awaiting_since[0] = time.monotonic()
+                                awaiting_reply.set()
                                 emit({"event": "command", "text": final_cmd})
                             else:
                                 play_chime_sync(audio_q)
@@ -407,6 +501,8 @@ def run_mic_loop(recognizer: Any, spotters: list[Any], wake_words: list[str], kw
                     final_cmd = (stripped or text).strip()
                     if final_cmd:
                         mode = "idle"
+                        awaiting_since[0] = time.monotonic()
+                        awaiting_reply.set()
                         emit({"event": "command", "text": final_cmd})
                 elif timed_out_idle:
                     utterance.clear()
@@ -419,6 +515,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="TARS Voice Wake-Word + Command Listener")
     parser.add_argument("--config", default=None, help="Path to tars config.json")
     parser.add_argument("--vad-rms", type=float, default=0.0035, help="Minimum energy VAD RMS threshold")
+    parser.add_argument("--follow-up-sec", type=float, default=10.0, help="Siri-style wake-free follow-up window after normal replies (0 to disable)")
     parser.add_argument("--test-wav", type=Path, default=None, help="Run offline wake+STT test on a WAV file")
     args = parser.parse_args()
 
@@ -429,7 +526,7 @@ def main() -> None:
         if args.test_wav is not None:
             run_test_wav(args.test_wav.expanduser(), recognizer, spotters, wake_words)
         else:
-            run_mic_loop(recognizer, spotters, wake_words, kws_threshold, args.vad_rms)
+            run_mic_loop(recognizer, spotters, wake_words, kws_threshold, args.vad_rms, args.follow_up_sec)
     except KeyboardInterrupt:
         pass
     except Exception as exc:

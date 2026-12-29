@@ -22,13 +22,14 @@ import (
 	"tars/internal/provider"
 	"tars/internal/store"
 	"tars/internal/tools"
+	"tars/internal/web"
 )
 
 const (
 	defaultSoulMD        = "# TARS — Tactical Local AI Assistant\n\n## Personality Parameters\n- honesty: 90%\n- humor: 75%\n\n## Directives\n1. Calm, direct, factual; state uncertainty plainly.\n2. Understated dry humor only when it does not obscure facts.\n3. Respect confirmation gates and workspace boundaries.\n4. Load on-demand skills with `read_file` only when needed.\n"
 	defaultUserMD        = "# User Profile\n\n- Style: concise, technical, direct\n"
 	defaultMemoryMD      = "# Long-Term Memory\n\n- Durable preferences and recurring facts (truncated at 8,000 chars).\n"
-	defaultSampleSkillMD = "---\nname: document_triage\ndescription: Summarize scanned PDFs or images via the OCR worker and store an idempotent digest in SQLite.\nalways: false\n---\n# Document Triage\n1. Call the mounted OCR MCP tool.\n2. Summarize key facts and call `save_ocr_doc`.\n"
+	defaultSampleSkillMD = "---\nname: document_triage\ndescription: Summarize scanned PDFs or images via the OCR worker and index them in the knowledge vault.\nalways: false\n---\n# Document Triage\n1. Call the mounted OCR MCP tool or `/ingest`.\n2. Summarize key facts and cite page numbers.\n"
 )
 
 func main() {
@@ -39,11 +40,17 @@ func main() {
 }
 
 func run(args []string) error {
-	if len(args) > 0 && args[0] == "init" {
-		return runInit(args[1:])
-	}
-	if len(args) > 0 && args[0] == "plugin" {
-		return runPluginCLI(args[1:])
+	if len(args) > 0 {
+		switch args[0] {
+		case "init":
+			return runInit(args[1:])
+		case "plugin":
+			return runPluginCLI(args[1:])
+		case "backup":
+			return runBackupCLI(args[1:])
+		case "restore":
+			return runRestoreCLI(args[1:])
+		}
 	}
 
 	fs := flag.NewFlagSet("tars", flag.ContinueOnError)
@@ -51,6 +58,8 @@ func run(args []string) error {
 	workspace := fs.String("workspace", "", "override workspace directory")
 	speakFlag := fs.Bool("speak", false, "automatically speak replies aloud via mounted TTS worker")
 	voiceFlag := fs.Bool("voice", false, "enable microphone wake-word + voice command listener")
+	skillFlag := fs.String("skill", "", "start directly in a specific installed skill mode (e.g. document_triage)")
+	webFlag := fs.Bool("web", false, "enable embedded local Web Console (PWA) on web.listen_addr")
 	daemonFlag := fs.Bool("daemon", false, "run headless without reading stdin (suitable for background/user-space daemon)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -69,11 +78,17 @@ func run(args []string) error {
 	if *voiceFlag {
 		cfg.Voice.Enabled = true
 	}
+	if strings.TrimSpace(*skillFlag) != "" {
+		cfg.DefaultSkill = strings.TrimSpace(*skillFlag)
+	}
+	if *webFlag {
+		cfg.Web.Enabled = true
+	}
 	if err := os.MkdirAll(cfg.Workspace, 0o755); err != nil {
 		return fmt.Errorf("ensure workspace: %w", err)
 	}
 
-	db, err := store.OpenSQLite(cfg.DBPath, cfg.LLM.APIKey, cfg.Bridge.Token, cfg.Siri.Token)
+	db, err := store.OpenSQLite(cfg.DBPath, cfg.LLM.APIKey, cfg.Bridge.Token, cfg.Siri.Token, cfg.Web.Token)
 	if err != nil {
 		return fmt.Errorf("open sqlite: %w", err)
 	}
@@ -98,7 +113,7 @@ func run(args []string) error {
 
 	// Channel-aware confirmation gate: never hang on stdin for headless/remote channels.
 	confirmFn := makeChannelAwareConfirm(*daemonFlag, cli)
-	reg := tools.NewRegistry(confirmFn, db, cfg.LLM.APIKey, cfg.Bridge.Token, cfg.Siri.Token)
+	reg := tools.NewRegistry(confirmFn, db, cfg.LLM.APIKey, cfg.Bridge.Token, cfg.Siri.Token, cfg.Web.Token)
 	tools.RegisterBuiltins(reg, cfg.Workspace, db)
 
 	bridge := mcpbridge.NewBridge()
@@ -135,9 +150,16 @@ func run(args []string) error {
 
 	ctxBuilder := core.NewContextBuilder(cfg.Workspace, pluginSkillDirs...)
 	router := core.NewFastPathRouter(cfg, db, reg, bridge.ToolCount, ctxBuilder.SoulParams)
+	ingestor := core.NewIngestor(cfg.Workspace, db, reg)
+	router.SetIngestor(ingestor)
+	modes := core.NewModeController(ctxBuilder.Skills, cfg.DefaultSkill)
+	router.SetModes(modes)
 	var voiceCh *channel.VoiceChannel
 	if cfg.Voice.Enabled {
 		voiceCh = channel.NewVoice(msgBus, cfg.Voice, os.Stdout)
+		if cfg.DefaultSkill != "" {
+			voiceCh.SetContinuous(true)
+		}
 	}
 	if cli != nil {
 		cli.SetSpeaker(func(sCtx context.Context, text string) error {
@@ -148,6 +170,9 @@ func run(args []string) error {
 			_, err := router.Speak(sCtx, "cli:local", text)
 			return err
 		}, !router.IsMuted())
+		if voiceCh != nil {
+			cli.SetOnTurnDone(voiceCh.Resume)
+		}
 		router.SetVoiceControl(cli.AutoSpeak, cli.SetAutoSpeak)
 	}
 	runner := core.NewAgentRunner(provider.NewClient(cfg.LLM), reg, cfg.LLM.MaxIterations)
@@ -157,6 +182,8 @@ func run(args []string) error {
 		core.WithSessionStore(sessions),
 		core.WithFastRouter(router),
 		core.WithPromptBuilder(ctxBuilder),
+		core.WithModes(modes),
+		core.WithWorkspace(cfg.Workspace),
 		core.WithTurnTimeout(turnTimeout),
 	)
 
@@ -212,6 +239,43 @@ func run(args []string) error {
 		}
 	}
 
+	var webSrv *web.Server
+	if cfg.Web.Enabled {
+		ws, wErr := web.NewServer(web.Dependencies{
+			Config:      cfg,
+			DB:          db,
+			Sessions:    sessions,
+			Ingestor:    ingestor,
+			Loop:        loop,
+			ToolCountFn: bridge.ToolCount,
+			SkillsFn:    ctxBuilder.Skills,
+			StopAudioFn: router.StopSpeaking,
+			PluginsDir:  plugin.DefaultDir(),
+		})
+		if wErr != nil {
+			return fmt.Errorf("invalid web config: %s", config.Redact(wErr.Error(), cfg.Web.Token))
+		}
+		webSrv = ws
+		if cfg.Web.TLSCert != "" && cfg.Web.TLSCert != cfg.Siri.TLSCert {
+			checkWebCert := func(_ context.Context) {
+				if st, inserted, cErr := channel.CheckAndRecordCertExpiry(cfg.Web.TLSCert, time.Now(), cfg.Web.CertWarnDays, db); cErr != nil {
+					fmt.Fprintf(os.Stderr, "[warn] web cert expiry check failed: %v\n", cErr)
+				} else if inserted {
+					fmt.Fprintf(os.Stderr, "[warn] %s\n", st.TodoText)
+				}
+			}
+			checkWebCert(ctx)
+			cronTasks = append(cronTasks, core.PeriodicTask{Interval: 24 * time.Hour, Fn: checkWebCert})
+		}
+	}
+
+	var inboxWatcher *core.InboxWatcher
+	if cfg.Web.WatchInboxSec > 0 {
+		inboxWatcher = core.NewInboxWatcher(ingestor, time.Duration(cfg.Web.WatchInboxSec)*time.Second, func(msg string) {
+			fmt.Fprintln(os.Stderr, msg)
+		})
+	}
+
 	// Independent outbound dispatcher decouples Siri/Bridge/Daemon replies from interactive CLI.
 	dispatchDone := make(chan struct{})
 	go func() {
@@ -223,6 +287,18 @@ func run(args []string) error {
 			case out, ok := <-msgBus.Outbound:
 				if !ok {
 					return
+				}
+				if voiceCh != nil && out.Metadata != nil {
+					if out.Metadata["voice_session"] == "end" {
+						voiceCh.EndSession()
+					} else {
+						switch out.Metadata["voice_continuous"] {
+						case "on":
+							voiceCh.SetContinuous(true)
+						case "off":
+							voiceCh.SetContinuous(false)
+						}
+					}
 				}
 				switch {
 				case out.Channel == "siri" && siriSrv != nil:
@@ -236,24 +312,37 @@ func run(args []string) error {
 				default:
 					if out.Err != "" {
 						fmt.Fprintf(os.Stderr, "[daemon %s:%s error] %s\n", out.Channel, out.ChatID, config.Redact(out.Err, cfg.LLM.APIKey, cfg.Bridge.Token, cfg.Siri.Token))
+						if out.Channel == "cli" && voiceCh != nil {
+							voiceCh.Resume()
+						}
 					} else if out.Text != "" {
 						fmt.Fprintf(os.Stdout, "[daemon %s:%s] %s\n", out.Channel, out.ChatID, out.Text)
-						if out.Channel == "bridge" && strings.HasPrefix(out.Text, "TARS Briefing") && !router.IsMuted() {
-							go func(spoken string) {
-								sCtx, sCancel := context.WithTimeout(ctx, 20*time.Second)
-								defer sCancel()
-								if _, sErr := router.Speak(sCtx, "bridge:tts", spoken); sErr != nil && ctx.Err() == nil {
-									fmt.Fprintf(os.Stderr, "[warn] daemon briefing TTS skipped: %v\n", sErr)
-								}
-							}(out.Text)
+						shouldSpeak := !router.IsMuted() && (out.Metadata == nil || out.Metadata["no_auto_speak"] != "1") &&
+							((out.Channel == "cli" && voiceCh != nil) || (out.Channel == "bridge" && strings.HasPrefix(out.Text, "TARS Briefing")))
+						if shouldSpeak {
+							if voiceCh != nil {
+								voiceCh.Pause()
+							}
+							sCtx, sCancel := context.WithTimeout(ctx, 25*time.Second)
+							if _, sErr := router.Speak(sCtx, "daemon:tts", out.Text); sErr != nil && ctx.Err() == nil {
+								fmt.Fprintf(os.Stderr, "[warn] daemon TTS skipped: %v\n", sErr)
+							}
+							sCancel()
+							if voiceCh != nil {
+								voiceCh.Resume()
+							}
+						} else if out.Channel == "cli" && voiceCh != nil {
+							voiceCh.Resume()
 						}
+					} else if out.Channel == "cli" && voiceCh != nil {
+						voiceCh.Resume()
 					}
 				}
 			}
 		}
 	}()
 
-	loopDone, cronDone, voiceDone, bridgeDone, siriDone := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	loopDone, cronDone, voiceDone, bridgeDone, siriDone, webDone, watcherDone := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go func() { defer close(loopDone); _ = loop.Run(ctx) }()
 	go func() { defer close(cronDone); core.NewCronScheduler(msgBus, cfg.Cron, cronTasks...).Run(ctx) }()
 	go func() {
@@ -280,16 +369,37 @@ func run(args []string) error {
 			}
 		}
 	}()
+	go func() {
+		defer close(webDone)
+		if webSrv != nil {
+			scheme := "http"
+			if webSrv.TLSEnabled() {
+				scheme = "https"
+			}
+			fmt.Fprintf(os.Stdout, "[web] local console listening at %s://%s\n", scheme, cfg.Web.ListenAddr)
+			if wErr := webSrv.Run(ctx); wErr != nil && ctx.Err() == nil {
+				fmt.Fprintf(os.Stderr, "[warn] web console stopped: %s\n", config.Redact(wErr.Error(), cfg.Web.Token))
+			}
+		}
+	}()
+	go func() {
+		defer close(watcherDone)
+		if inboxWatcher != nil {
+			inboxWatcher.Run(ctx)
+		}
+	}()
 
 	if *daemonFlag {
-		fmt.Fprintf(os.Stdout, "TARS daemon online (bridge=%v, siri=%v, mcp_tools=%d). Send SIGINT/SIGTERM to stop.\n",
-			bridgeCh != nil, siriSrv != nil, bridge.ToolCount())
+		fmt.Fprintf(os.Stdout, "TARS daemon online (web=%v, bridge=%v, siri=%v, mcp_tools=%d). Send SIGINT/SIGTERM to stop.\n",
+			webSrv != nil, bridgeCh != nil, siriSrv != nil, bridge.ToolCount())
 		<-ctx.Done()
 		err = nil
 	} else {
 		err = cli.Start(ctx)
 	}
 	cancel()
+	<-watcherDone
+	<-webDone
 	<-siriDone
 	<-bridgeDone
 	<-voiceDone
@@ -428,4 +538,63 @@ func runPluginCLI(args []string) error {
 	default:
 		return errors.New("usage: tars plugin [--dir <path>] {list|enable <name>|disable <name>|doctor}")
 	}
+}
+
+func runBackupCLI(args []string) error {
+	fs := flag.NewFlagSet("tars backup", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to config.json (default ~/.tars/config.json)")
+	outFlag := fs.String("out", "", "destination .tar.gz path (default ~/.tars/backups/tars-vault-<timestamp>.tar.gz)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	dest := strings.TrimSpace(*outFlag)
+	if dest == "" {
+		baseDir := filepath.Dir(cfg.DBPath)
+		dest = filepath.Join(baseDir, "backups", fmt.Sprintf("tars-vault-%s.tar.gz", time.Now().Format("20060102-150405")))
+	} else {
+		dest = config.ExpandHome(dest)
+	}
+	manifest, err := store.BackupVault(nil, cfg.Workspace, cfg.DBPath, dest)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Backup created: %s (%d files, %d bytes, sha256 manifest verified)\n", dest, manifest.FileCount, manifest.TotalBytes)
+	return nil
+}
+
+func runRestoreCLI(args []string) error {
+	fs := flag.NewFlagSet("tars restore", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to config.json (default ~/.tars/config.json)")
+	wsFlag := fs.String("workspace", "", "override target workspace directory")
+	dbFlag := fs.String("db", "", "override target sqlite db path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	rest := fs.Args()
+	if len(rest) == 0 || strings.TrimSpace(rest[0]) == "" {
+		return errors.New("usage: tars restore [--config <path>] [--workspace <dir>] [--db <file>] <backup.tar.gz>")
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	targetWS := cfg.Workspace
+	if strings.TrimSpace(*wsFlag) != "" {
+		targetWS = config.ExpandHome(*wsFlag)
+	}
+	targetDB := cfg.DBPath
+	if strings.TrimSpace(*dbFlag) != "" {
+		targetDB = config.ExpandHome(*dbFlag)
+	}
+	archive := config.ExpandHome(rest[0])
+	manifest, err := store.RestoreVault(archive, targetWS, targetDB)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Restored %d files (%d bytes) into workspace=%s db=%s (checksums verified)\n", manifest.FileCount, manifest.TotalBytes, targetWS, targetDB)
+	return nil
 }

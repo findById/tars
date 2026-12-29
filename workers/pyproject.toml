@@ -8,7 +8,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-ocr = ["rapidocr-onnxruntime>=1.4.0", "pillow>=10.0.0"]
+ocr = ["rapidocr-onnxruntime>=1.4.0", "pillow>=10.0.0", "pymupdf>=1.24.0"]
 tts = ["kokoro-onnx>=0.4.0", "soundfile>=0.12.0"]
 stt = ["sherpa-onnx>=1.10.0", "soundfile>=0.12.0", "sounddevice>=0.5.0"]
 homekit = ["HAP-python>=6.0.1", "aiohttp>=3.9.0"]

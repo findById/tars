@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"tars/internal/bus"
@@ -39,6 +40,8 @@ type FastPathRouter struct {
 	getAutoSpeak   func() bool
 	setAutoSpeak   func(bool)
 	stateSyncer    StateSyncFunc
+	modes          *ModeController
+	ingestor       *Ingestor
 	muteFlagPath   string
 	throttleWindow time.Duration
 
@@ -95,6 +98,18 @@ func (r *FastPathRouter) SetStateSyncer(fn StateSyncFunc) {
 	r.mu.Unlock()
 }
 
+func (r *FastPathRouter) SetModes(m *ModeController) {
+	r.mu.Lock()
+	r.modes = m
+	r.mu.Unlock()
+}
+
+func (r *FastPathRouter) SetIngestor(g *Ingestor) {
+	r.mu.Lock()
+	r.ingestor = g
+	r.mu.Unlock()
+}
+
 func (r *FastPathRouter) SetThrottleWindow(d time.Duration) {
 	r.mu.Lock()
 	r.throttleWindow = d
@@ -142,11 +157,14 @@ func (r *FastPathRouter) TryHandle(ctx context.Context, msg bus.InboundMessage) 
 			"  /todo add <text>    Add a todo item",
 			"  /todo done <id>     Mark a todo item complete",
 			"  /memory [query]     List or search saved long-term memories",
+			"  /kb [query]         Search traceable local knowledge vault (citations + page/time)",
+			"  /ingest <path>      Ingest & archive a workspace file (PDF/DOCX/image/audio/md)",
 			"  /ocr inbox          OCR and archive files under workspace/inbox",
 			"  /ocr <path>         Run mounted OCR MCP worker on a file",
 			"  /say <text>         Speak text via mounted TTS MCP worker",
 			"  /tts mute [on|off]  Mute/unmute TTS playback and broadcast state to bridges",
 			"  /voice [on|off]     Toggle automatic voice playback for replies",
+			"  /mode enter <skill> Enter continuous voice/text mode for any skill (or /mode exit)",
 			"  /quit               Exit CLI",
 		}, "\n"), true, nil
 	case "/status":
@@ -165,11 +183,20 @@ func (r *FastPathRouter) TryHandle(ctx context.Context, msg bus.InboundMessage) 
 	case "/memory":
 		out, err := r.handleMemory(rest)
 		return out, true, err
+	case "/kb":
+		out, err := r.handleKB(rest)
+		return out, true, err
+	case "/ingest":
+		out, err := r.handleIngest(ctx, msg.SessionKey(), rest)
+		return out, true, err
 	case "/ocr":
 		out, err := r.handleOCR(ctx, msg.SessionKey(), rest)
 		return out, true, err
 	case "/say":
 		out, err := r.handleSay(ctx, msg.SessionKey(), rest)
+		return out, true, err
+	case "/mode":
+		out, err := r.handleMode(msg.SessionKey(), rest)
 		return out, true, err
 	default:
 		return "", false, nil
@@ -223,7 +250,17 @@ func (r *FastPathRouter) handleBriefing() (string, error) {
 			total, _ := r.db.CountMemories()
 			memoriesSummary = fmt.Sprintf("\nRecent Memories (%d total):\n%s", total, tools.FormatMemories(mems))
 		}
-		if docs, err := r.db.ListRecentOCRDocs(3); err == nil && len(docs) > 0 {
+		if kdocs, err := r.db.ListKnowledgeDocs("", 3); err == nil && len(kdocs) > 0 {
+			var lines []string
+			for _, d := range kdocs {
+				summary := strings.ReplaceAll(strings.TrimSpace(d.Summary), "\n", " ")
+				if runes := []rune(summary); len(runes) > 80 {
+					summary = string(runes[:80]) + "..."
+				}
+				lines = append(lines, fmt.Sprintf("- [%s] %s: %s", d.DocType, d.Title, summary))
+			}
+			ocrSummary = "\nRecent Archived Docs:\n" + strings.Join(lines, "\n")
+		} else if docs, err := r.db.ListRecentOCRDocs(3); err == nil && len(docs) > 0 {
 			var lines []string
 			for _, d := range docs {
 				summary := strings.ReplaceAll(strings.TrimSpace(d.Summary), "\n", " ")
@@ -254,6 +291,46 @@ func (r *FastPathRouter) handleMemory(rest string) (string, error) {
 		return "", err
 	}
 	return tools.FormatMemories(items), nil
+}
+
+func (r *FastPathRouter) handleKB(rest string) (string, error) {
+	if r.db == nil {
+		return "Knowledge vault not initialized.", nil
+	}
+	q := strings.TrimSpace(rest)
+	if q == "" {
+		docs, err := r.db.ListKnowledgeDocs("", 15)
+		if err != nil {
+			return "", err
+		}
+		return tools.FormatKnowledgeDocs(docs), nil
+	}
+	hits, err := r.db.SearchKnowledge(q, 8)
+	if err != nil {
+		return "", err
+	}
+	return tools.FormatKnowledgeHits(hits), nil
+}
+
+func (r *FastPathRouter) handleIngest(ctx context.Context, sessionKey, rest string) (string, error) {
+	p := strings.TrimSpace(rest)
+	if p == "" {
+		return "Usage: /ingest <workspace-relative-path>", nil
+	}
+	r.mu.Lock()
+	ing := r.ingestor
+	r.mu.Unlock()
+	if ing == nil {
+		ing = NewIngestor(r.cfg.Workspace, r.db, r.registry)
+	}
+	res, err := ing.IngestFile(ctx, sessionKey, p, false)
+	if err != nil {
+		return "", err
+	}
+	if res.Skipped {
+		return fmt.Sprintf("Already indexed: #%d %s (%s, %d chunks)", res.DocID, res.Title, res.ArchivePath, res.ChunkCount), nil
+	}
+	return fmt.Sprintf("Indexed #%d [%s] %s -> %s (%d chunks)", res.DocID, res.DocType, res.Title, res.ArchivePath, res.ChunkCount), nil
 }
 
 func (r *FastPathRouter) handleTTS(rest, origin string) (string, bool, error) {
@@ -539,15 +616,73 @@ func (r *FastPathRouter) Speak(ctx context.Context, sessionKey, textArg string) 
 	return r.handleSay(ctx, sessionKey, textArg)
 }
 
+// StopSpeaking interrupts any active local TTS playback cleanly via mounted tts_stop tool
+// (falling back to tracked runtime player PID when TTS runs in an on-demand subprocess).
+func (r *FastPathRouter) StopSpeaking(ctx context.Context) bool {
+	if toolName := r.findTool("tts_stop"); toolName != "" && r.registry != nil {
+		sCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		out, err := r.registry.Execute(sCtx, "system:audio", toolName, map[string]any{})
+		cancel()
+		if err == nil && strings.Contains(out, `"stopped": true`) {
+			return true
+		}
+	}
+	pidPath := strings.TrimSpace(os.Getenv("TARS_TTS_PID_FILE"))
+	if pidPath == "" {
+		pidPath = config.ExpandHome("~/.tars/runtime/tts_player.pid")
+	} else {
+		pidPath = config.ExpandHome(pidPath)
+	}
+	raw, err := os.ReadFile(pidPath)
+	if err != nil {
+		return false
+	}
+	_ = os.Remove(pidPath)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 1 {
+		return false
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	return proc.Signal(syscall.SIGTERM) == nil
+}
+
 func (r *FastPathRouter) handleSay(ctx context.Context, sessionKey, textArg string) (string, error) {
 	if textArg == "" {
 		return "Usage: /say <text>", nil
 	}
-	toolName := r.findTool("tts", "speak", "say")
+	toolName := r.findTool("tts_speak", "speak", "say")
 	if toolName == "" {
 		return "TTS MCP worker not mounted. Configure a TTS server in config.json.", nil
 	}
 	return r.registry.Execute(ctx, sessionKey, toolName, map[string]any{"text": textArg, "play": true})
+}
+
+func (r *FastPathRouter) handleMode(sessionKey, rest string) (string, error) {
+	r.mu.Lock()
+	modes := r.modes
+	r.mu.Unlock()
+	if modes == nil {
+		return "Mode controller is not initialized.", nil
+	}
+	fields := strings.Fields(strings.TrimSpace(rest))
+	if len(fields) == 0 || strings.EqualFold(fields[0], "status") {
+		return modes.Status(sessionKey), nil
+	}
+	sub := strings.ToLower(fields[0])
+	arg := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rest), fields[0]))
+	switch sub {
+	case "enter", "on", "start":
+		reply, _, err := modes.Enter(sessionKey, arg, false)
+		return reply, err
+	case "exit", "off", "stop":
+		return modes.Exit(sessionKey, false)
+	default:
+		reply, _, err := modes.Enter(sessionKey, rest, false)
+		return reply, err
+	}
 }
 
 func (r *FastPathRouter) findTool(keywords ...string) string {

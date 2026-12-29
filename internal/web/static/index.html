@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>TARS — Local AI Vault</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header>
+      <div class="brand">
+        <span>TARS</span>
+        <span id="privacyPill" class="pill">检测隐私模式...</span>
+      </div>
+      <div class="row" style="gap:8px;flex-wrap:nowrap;">
+        <span id="hdrStats" class="mono" style="color:var(--muted)">Loading...</span>
+        <button class="btn secondary" style="padding:6px 11px;font-size:12px;" onclick="stopAudio()" title="立即打断当前本地语音播报">停止播报</button>
+        <button class="btn secondary" style="padding:6px 11px;font-size:12px;" onclick="promptToken()">Token</button>
+      </div>
+    </header>
+
+    <div id="authBar" class="row">
+      <span style="color:var(--warn);font-size:13px;">需要认证令牌 (TARS_WEB_TOKEN)：</span>
+      <input id="tokenInput" type="password" placeholder="粘贴 Bearer Token" style="max-width:280px" />
+      <button class="btn" onclick="saveToken()">保存并连接</button>
+    </div>
+
+    <nav>
+      <div class="nav-tabs">
+        <button class="tab-btn active" onclick="showTab('chat', this)">对话 & 录音</button>
+        <button class="tab-btn" onclick="showTab('kb', this)">知识库 & 归档</button>
+        <button class="tab-btn" onclick="showTab('todos', this)">待办 & 记忆</button>
+        <button class="tab-btn" onclick="showTab('sys', this)">系统 & 隐私</button>
+      </div>
+      <button class="btn secondary mobile-only" style="padding:6px 10px;font-size:12px;" onclick="toggleSidebar()">会话列表</button>
+    </nav>
+
+    <main id="mainArea" class="chat-mode">
+      <!-- CHAT & VOICE -->
+      <section id="tab-chat" class="tab active">
+        <aside id="sessionSidebar" class="session-sidebar">
+          <div class="row" style="justify-content:space-between;">
+            <strong style="font-size:13px;color:var(--accent);">会话列表</strong>
+            <button class="btn" style="padding:5px 10px;font-size:12px;" onclick="newSession()">+ 新建</button>
+          </div>
+          <div id="sessionList" class="session-list"></div>
+        </aside>
+
+        <div class="card chat-card">
+          <h3>
+            <span id="chatHeaderTitle">会话：默认对话</span>
+            <span class="mono" style="color:var(--muted);font-weight:400;">Enter 发送 · Shift+Enter 换行</span>
+          </h3>
+          <div id="skillBar" class="row" style="margin-bottom:8px;gap:6px;"></div>
+          <div id="chatBox" class="chat-box"></div>
+          <div class="composer">
+            <textarea id="chatInput" rows="1" placeholder="输入消息或命令（如：/kb 关键词，或让 TARS 分析已上传的文档/录音）..." oninput="autoResize(this)" onkeydown="handleChatKey(event)"></textarea>
+            <div class="composer-actions">
+              <button class="btn" id="sendBtn" onclick="sendChat()">发送</button>
+              <button class="btn danger" id="stopGenBtn" style="display:none;" onclick="stopGeneration()">停止生成</button>
+              <button class="btn secondary" id="recBtn" onclick="toggleRecord()">录音归档</button>
+            </div>
+          </div>
+          <div id="recStatus" class="mono" style="color:var(--muted);margin-top:6px;"></div>
+        </div>
+      </section>
+
+      <!-- KNOWLEDGE VAULT -->
+      <section id="tab-kb" class="tab">
+        <div class="grid-2">
+          <div class="card">
+            <h3>文档 / 扫描件 / 会议录音拖拽归档</h3>
+            <div id="dropzone" class="dropzone" onclick="document.getElementById('fileInput').click()">
+              点击选择文件或拖拽至此<br />
+              <span class="mono" style="font-size:11px;">.txt · .md · .docx · .pdf · .png · .jpg · .wav · .m4a · .mp3 · .webm</span>
+              <input id="fileInput" type="file" style="display:none" multiple onchange="uploadFiles(this.files)" />
+            </div>
+            <div id="uploadLog" class="mono" style="margin-top:10px;color:var(--accent-2);white-space:pre-wrap;"></div>
+          </div>
+
+          <div class="card">
+            <h3>快速写入可溯源笔记</h3>
+            <div class="row" style="margin-bottom:8px;">
+              <input id="noteTitle" type="text" placeholder="标题（如：会议纪要 / 读书笔记）" style="flex:1" />
+              <input id="noteTags" type="text" placeholder="标签（如：工作, 备忘）" style="max-width:180px" />
+            </div>
+            <textarea id="noteContent" rows="4" placeholder="输入正文内容，将自动切片并进入 FTS5 本地知识库..."></textarea>
+            <div style="margin-top:8px;"><button class="btn" onclick="ingestNote()">保存入库</button></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>可溯源全文检索（点击命中卡片可查看完整切片与原件）</h3>
+          <div class="row" style="margin-bottom:12px;">
+            <input id="kbQuery" type="text" placeholder="输入关键词（中英文皆可）..." style="flex:1" onkeydown="if(event.key==='Enter')searchKB()" />
+            <button class="btn" onclick="searchKB()">检索</button>
+            <button class="btn secondary" onclick="loadDocs()">刷新文档列表</button>
+          </div>
+          <div id="kbHits" class="list"></div>
+        </div>
+
+        <div class="card">
+          <h3>已归档知识文档（点击预览全部页码/时间戳切片）</h3>
+          <div id="kbDocs" class="list"></div>
+        </div>
+      </section>
+
+      <!-- TODOS & MEMORIES -->
+      <section id="tab-todos" class="tab">
+        <div class="grid-2">
+          <div class="card">
+            <h3>待办事项</h3>
+            <div class="row" style="margin-bottom:10px;">
+              <input id="todoInput" type="text" placeholder="新增待办..." style="flex:1" onkeydown="if(event.key==='Enter')addTodo()" />
+              <button class="btn" onclick="addTodo()">添加</button>
+            </div>
+            <div id="todoList" class="list"></div>
+          </div>
+          <div class="card">
+            <h3>个人长期记忆（SQLite FTS5）</h3>
+            <div class="row" style="margin-bottom:10px;">
+              <input id="memContent" type="text" placeholder="记录个人偏好、常用习惯或重要事实..." style="flex:1" />
+              <input id="memCat" type="text" placeholder="分类（general/work）" style="max-width:160px" />
+              <button class="btn" onclick="addMemory()">保存</button>
+            </div>
+            <div id="memList" class="list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SYSTEM & PRIVACY -->
+      <section id="tab-sys" class="tab">
+        <div class="grid-2">
+          <div class="card">
+            <h3>隐私与脱敏网关状态（tars-agent）</h3>
+            <pre id="privacyStatus" class="mono" style="margin:0 0 10px;white-space:pre-wrap;color:var(--text);">Loading...</pre>
+            <div id="piiEditorBox" style="display:none;">
+              <label class="mono" style="color:var(--muted);display:block;margin-bottom:6px;">自定义脱敏实体（每行一个敏感姓名/机构名/编号，保存即刻生效）：</label>
+              <textarea id="piiEntitiesText" rows="4" class="mono" placeholder="张三&#10;示例科技有限公司"></textarea>
+              <div style="margin-top:8px;"><button class="btn" onclick="savePIIEntities()">同步到 tars-agent</button></div>
+            </div>
+          </div>
+          <div class="card">
+            <h3>
+              <span>运行状态 & 一致性备份</span>
+              <button class="btn" style="padding:5px 11px;font-size:12px;" onclick="triggerBackup()">立即热备 Vault</button>
+            </h3>
+            <pre id="sysStatus" class="mono" style="margin:0;white-space:pre-wrap;color:var(--text);">Loading...</pre>
+            <div id="backupStatus" class="mono" style="margin-top:8px;color:var(--accent-2);"></div>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>插件管理（~/.tars/plugins）</h3>
+            <div id="pluginList" class="list"></div>
+          </div>
+          <div class="card">
+            <h3>
+              <span>技能前置词表过滤（热更新）</span>
+              <select id="blocklistSelect" style="width:auto;padding:4px 8px;font-size:12px;" onchange="onBlocklistChange()"></select>
+            </h3>
+            <textarea id="blocklistText" rows="7" class="mono" placeholder="当前未配置带 blocklist_file 的 Skill..."></textarea>
+            <div style="margin-top:8px;"><button class="btn" id="saveBlocklistBtn" onclick="saveBlocklist()">保存词表</button></div>
+          </div>
+        </div>
+        <div class="card">
+          <h3>近期审计日志（已自动脱敏）</h3>
+          <div id="auditList" class="list"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- KNOWLEDGE DOC PREVIEW MODAL -->
+  <div id="docModal" class="modal-backdrop" onclick="if(event.target===this)closeDocModal()">
+    <div class="modal">
+      <div class="modal-head">
+        <strong id="docModalTitle">文档详情</strong>
+        <div class="row" style="gap:6px;">
+          <button id="docReindexBtn" class="btn secondary" style="display:none;padding:6px 10px;font-size:12px;" onclick="reindexCurrentDoc()">重新解析</button>
+          <button id="docDownloadBtn" class="btn secondary" style="display:none;padding:6px 10px;font-size:12px;" onclick="downloadCurrentDoc()">下载原件</button>
+          <button id="docDeleteBtn" class="btn danger" style="padding:6px 10px;font-size:12px;" onclick="deleteCurrentDoc()">删除</button>
+          <button class="btn secondary" style="padding:6px 10px;font-size:12px;" onclick="closeDocModal()">关闭</button>
+        </div>
+      </div>
+      <div id="docAudioWrap" style="display:none;padding:10px 16px;border-bottom:1px solid var(--border);background:var(--bg);">
+        <audio id="docAudioPlayer" controls style="width:100%;height:38px;"></audio>
+      </div>
+      <div id="docModalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

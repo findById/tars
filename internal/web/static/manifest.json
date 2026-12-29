@@ -1,0 +1,9 @@
+{
+  "name": "TARS Local Vault",
+  "short_name": "TARS",
+  "description": "Local-First AI Assistant, Knowledge Vault & Voice Recorder",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b1020",
+  "theme_color": "#111827"
+}

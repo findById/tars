@@ -16,6 +16,7 @@
     "command": "uv",
     "args": ["run", "--project", "workers", "python", "workers/voice_listener.py"]
   },
+  "default_skill": "",
   "bridge": {
     "enabled": false,
     "listen_addr": "127.0.0.1:8788",
@@ -49,6 +50,15 @@
     "allow_insecure_http": false,
     "cert_warn_days": 30,
     "sync_timeout_seconds": 30
+  },
+  "web": {
+    "enabled": false,
+    "listen_addr": "127.0.0.1:8790",
+    "token": "",
+    "tls_cert": "",
+    "tls_key": "",
+    "cert_warn_days": 30,
+    "watch_inbox_sec": 3
   },
   "wake_words": ["hey tars", "塔斯"],
   "kws_threshold": 0.5,

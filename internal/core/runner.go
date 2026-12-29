@@ -34,20 +34,62 @@ func NewAgentRunner(llm provider.Client, tools ToolExecutor, maxIterations int) 
 	}
 }
 
+type StreamEvent struct {
+	Type string `json:"type"` // "status", "tool", "delta", "done", "error"
+	Text string `json:"text,omitempty"`
+	Tool string `json:"tool,omitempty"`
+}
+
+type EventFunc func(StreamEvent)
+
 func (r *AgentRunner) Run(ctx context.Context, sessionKey string, messages []provider.Message) (string, []provider.Message, error) {
+	return r.run(ctx, sessionKey, messages, true, nil)
+}
+
+func (r *AgentRunner) RunStream(ctx context.Context, sessionKey string, messages []provider.Message, emit EventFunc) (string, []provider.Message, error) {
+	return r.run(ctx, sessionKey, messages, true, emit)
+}
+
+// RunWithoutTools executes a pure conversational turn with zero tools exposed to the LLM
+// (used by Kids' English Tutor mode so children can never trigger device/file/memory tools).
+func (r *AgentRunner) RunWithoutTools(ctx context.Context, sessionKey string, messages []provider.Message) (string, []provider.Message, error) {
+	return r.run(ctx, sessionKey, messages, false, nil)
+}
+
+func (r *AgentRunner) RunWithoutToolsStream(ctx context.Context, sessionKey string, messages []provider.Message, emit EventFunc) (string, []provider.Message, error) {
+	return r.run(ctx, sessionKey, messages, false, emit)
+}
+
+func (r *AgentRunner) run(ctx context.Context, sessionKey string, messages []provider.Message, enableTools bool, emit EventFunc) (string, []provider.Message, error) {
 	working := make([]provider.Message, len(messages))
 	copy(working, messages)
 
 	var specs []provider.ToolSpec
-	if r.tools != nil {
+	if enableTools && r.tools != nil {
 		specs = r.tools.Specs()
 	}
 
+	streamer, canStream := r.llm.(provider.StreamingClient)
+
 	for iter := 0; iter < r.maxIterations; iter++ {
-		resp, err := r.llm.Chat(ctx, provider.ChatRequest{
+		var (
+			resp provider.ChatResponse
+			err  error
+		)
+		req := provider.ChatRequest{
 			Messages: working,
 			Tools:    specs,
-		})
+		}
+		if emit != nil && canStream {
+			resp, err = streamer.ChatStream(ctx, req, func(delta string) {
+				emit(StreamEvent{Type: "delta", Text: delta})
+			})
+		} else {
+			resp, err = r.llm.Chat(ctx, req)
+			if err == nil && emit != nil && len(resp.ToolCalls) == 0 && resp.Content != "" {
+				emit(StreamEvent{Type: "delta", Text: resp.Content})
+			}
+		}
 		if err != nil {
 			return "", working, err
 		}
@@ -73,6 +115,9 @@ func (r *AgentRunner) Run(ctx context.Context, sessionKey string, messages []pro
 		}
 
 		for _, tc := range normalizedCalls {
+			if emit != nil {
+				emit(StreamEvent{Type: "tool", Tool: tc.Function.Name, Text: "调用工具: " + tc.Function.Name})
+			}
 			toolOut := truncateToolOutput(r.invokeTool(ctx, sessionKey, tc), maxToolOutputRunes)
 			working = append(working, provider.Message{
 				Role:       "tool",

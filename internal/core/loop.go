@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"hash/fnv"
+	"strings"
 	"sync"
 	"time"
 	"unicode"
@@ -61,6 +62,8 @@ type AgentLoop struct {
 	sessions    SessionStore
 	router      FastRouter
 	prompt      SystemPromptBuilder
+	modes       *ModeController
+	workspace   string
 	turnTimeout time.Duration
 	sem         chan struct{}
 	lockShards  [sessionLockShards]sync.Mutex
@@ -77,6 +80,8 @@ func WithSessionStore(s SessionStore) LoopOption {
 }
 func WithFastRouter(r FastRouter) LoopOption             { return func(l *AgentLoop) { l.router = r } }
 func WithPromptBuilder(p SystemPromptBuilder) LoopOption { return func(l *AgentLoop) { l.prompt = p } }
+func WithModes(m *ModeController) LoopOption             { return func(l *AgentLoop) { l.modes = m } }
+func WithWorkspace(ws string) LoopOption                 { return func(l *AgentLoop) { l.workspace = ws } }
 func WithTurnTimeout(d time.Duration) LoopOption {
 	return func(l *AgentLoop) {
 		if d > 0 {
@@ -132,6 +137,10 @@ func (l *AgentLoop) Run(ctx context.Context) error {
 }
 
 func (l *AgentLoop) HandleMessage(ctx context.Context, msg bus.InboundMessage) bus.OutboundMessage {
+	return l.HandleMessageStream(ctx, msg, nil)
+}
+
+func (l *AgentLoop) HandleMessageStream(ctx context.Context, msg bus.InboundMessage, emit EventFunc) bus.OutboundMessage {
 	key := msg.SessionKey()
 	mu := l.sessionLock(key)
 	mu.Lock()
@@ -142,28 +151,94 @@ func (l *AgentLoop) HandleMessage(ctx context.Context, msg bus.InboundMessage) b
 			if err != nil {
 				return makeOutbound(msg, "", err.Error(), nil)
 			}
+			if emit != nil && reply != "" {
+				emit(StreamEvent{Type: "delta", Text: reply})
+			}
+			lowerCmd := strings.ToLower(strings.TrimSpace(msg.Text))
+			switch {
+			case strings.HasPrefix(lowerCmd, "/mode enter "):
+				return makeOutbound(msg, reply, "", map[string]string{"voice_continuous": "on"})
+			case lowerCmd == "/mode exit":
+				return makeOutbound(msg, reply, "", map[string]string{"voice_continuous": "off"})
+			}
 			return makeOutbound(msg, reply, "", map[string]string{"no_auto_speak": "1"})
 		}
 	}
 
-	history, err := l.sessions.Load(key)
+	// Natural bilingual voice/text mode switching & goodbye ("进入/退出 xxx 模式", "拜拜", "Bye").
+	if l.modes != nil {
+		if reply, action, handled, err := l.modes.TryHandleNaturalCommand(key, msg.Text); handled {
+			if err != nil {
+				return makeOutbound(msg, "", err.Error(), nil)
+			}
+			if emit != nil && reply != "" {
+				emit(StreamEvent{Type: "delta", Text: reply})
+			}
+			extra := map[string]string{}
+			switch action {
+			case "on", "off":
+				extra["voice_continuous"] = action
+			case "end":
+				extra["voice_session"] = "end"
+			}
+			return makeOutbound(msg, reply, "", extra)
+		}
+	}
+
+	// Universal Skill Guardrail Engine (blocklist_file, isolated_history, tools: none).
+	var activeSkill SkillMeta
+	hasActiveSkill := false
+	if l.modes != nil {
+		activeSkill, hasActiveSkill = l.modes.ActiveSkill(key)
+	}
+	if hasActiveSkill && activeSkill.BlocklistFile != "" {
+		if blocked, _, redirect := CheckSkillBlocklist(l.workspace, activeSkill, msg.Text); blocked {
+			if emit != nil && redirect != "" {
+				emit(StreamEvent{Type: "delta", Text: redirect})
+			}
+			return makeOutbound(msg, redirect, "", nil)
+		}
+	}
+
+	histKey := key
+	if hasActiveSkill && activeSkill.IsolatedHistory {
+		histKey = key + ":" + skillDisplayName(activeSkill)
+	}
+	history, err := l.sessions.Load(histKey)
 	if err != nil {
 		return makeOutbound(msg, "", fmt.Sprintf("load session: %v", err), nil)
 	}
 	history = sanitizeHistory(history)
-	sysPrompt := "You are TARS, a calm, honest, efficient local tactical AI assistant with understated dry humor."
-	if l.prompt != nil {
-		if built, err := l.prompt.Build(); err == nil && built != "" {
-			sysPrompt = built
+
+	var sysPrompt string
+	if hasActiveSkill && activeSkill.DisableTools {
+		// Isolated zero-tool skill mode uses the skill's own focused system instructions cleanly.
+		sysPrompt = activeSkill.Body
+		if strings.TrimSpace(sysPrompt) == "" {
+			sysPrompt = "You are TARS acting strictly within skill mode: " + skillDisplayName(activeSkill)
 		}
+	} else {
+		sysPrompt = "You are TARS, a calm, honest, efficient local tactical AI assistant with understated dry humor."
+		if l.prompt != nil {
+			if built, err := l.prompt.Build(); err == nil && built != "" {
+				sysPrompt = built
+			}
+		}
+		if hasActiveSkill {
+			sysPrompt += fmt.Sprintf("\n\n## ACTIVE SKILL MODE: %s\nStay focused on this skill workflow until the user exits this mode.\n%s", skillDisplayName(activeSkill), activeSkill.Body)
+		}
+		sysPrompt += "\n\n[Language Policy] Always match the exact language of the user's LATEST message, regardless of earlier turns."
 	}
-	sysPrompt += "\n\n[Language Policy] Always match the exact language of the user's LATEST message, regardless of earlier turns."
 
 	userIdx := 1 + len(history)
 	turnInput := make([]provider.Message, 0, len(history)+2)
 	turnInput = append(turnInput, provider.Message{Role: "system", Content: sysPrompt})
 	turnInput = append(turnInput, history...)
-	turnInput = append(turnInput, provider.Message{Role: "user", Content: msg.Text + turnInstructionSuffix(msg)})
+	userContent := msg.Text
+	if !(hasActiveSkill && activeSkill.DisableTools) {
+		userContent += turnInstructionSuffix(msg)
+	}
+	turnInput = append(turnInput, provider.Message{Role: "user", Content: userContent})
 
 	turnCtx := ctx
 	if l.turnTimeout > 0 {
@@ -172,11 +247,18 @@ func (l *AgentLoop) HandleMessage(ctx context.Context, msg bus.InboundMessage) b
 		defer cancel()
 	}
 
-	reply, updated, err := l.runner.Run(turnCtx, key, turnInput)
+	var (
+		reply   string
+		updated []provider.Message
+	)
+	if hasActiveSkill && activeSkill.DisableTools {
+		reply, updated, err = l.runner.RunWithoutToolsStream(turnCtx, histKey, turnInput, emit)
+	} else {
+		reply, updated, err = l.runner.RunStream(turnCtx, histKey, turnInput, emit)
+	}
 	if err != nil {
 		return makeOutbound(msg, "", err.Error(), nil)
 	}
-	// Restore clean user text before persisting and strip transient reasoning_content across turns.
 	if userIdx < len(updated) && updated[userIdx].Role == "user" {
 		updated[userIdx].Content = msg.Text
 	}
@@ -186,7 +268,7 @@ func (l *AgentLoop) HandleMessage(ctx context.Context, msg bus.InboundMessage) b
 	for i := range updated {
 		updated[i].ReasoningContent = ""
 	}
-	if err := l.sessions.Save(key, updated); err != nil {
+	if err := l.sessions.Save(histKey, updated); err != nil {
 		return makeOutbound(msg, reply, fmt.Sprintf("save session: %v", err), nil)
 	}
 	return makeOutbound(msg, reply, "", nil)
@@ -246,7 +328,6 @@ func detectInputLanguage(text string) string {
 	if cjk == 0 && latin == 0 {
 		return ""
 	}
-	// Each CJK character carries ~2x semantic weight of a Latin letter.
 	if cjk*2 >= latin {
 		return "zh"
 	}
@@ -261,11 +342,9 @@ func sanitizeHistory(msgs []provider.Message) []provider.Message {
 		m := msgs[i]
 		m.ReasoningContent = ""
 		if m.Role == "tool" {
-			// Skip any tool message that doesn't follow an assistant message with tool_calls.
 			continue
 		}
 		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
-			// Only keep an assistant tool_calls turn if all following tool responses are present.
 			j := i + 1
 			for j < len(msgs) && msgs[j].Role == "tool" {
 				j++

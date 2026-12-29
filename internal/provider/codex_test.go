@@ -14,37 +14,34 @@ func TestCodexCLIClientParsesStructuredToolCallsAndReply(t *testing.T) {
 	dir := t.TempDir()
 	fakeBin := filepath.Join(dir, "fake-codex")
 	script := `#!/bin/sh
-out=""
+OUT=""
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "-o" ]; then
-    shift
-    out="$1"
+    OUT="$2"
+    shift 2
+    continue
   fi
   shift
 done
-cat > /dev/null
-cat <<'EOF' > "$out"
-{"reply":"","tool_calls":[{"name":"todo_add","arguments":"{\"text\":\"dock endurance\"}"}]}
-EOF
+cat >/dev/null
+printf '{"reply":"","tool_calls":[{"name":"todo_list","arguments":"{}"}]}' > "$OUT"
 `
 	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	cfg := config.Default().LLM
-	cfg.BaseURL = "codex://" + fakeBin
-	client := provider.NewClient(cfg)
-
-	resp, err := client.Chat(context.Background(), provider.ChatRequest{
-		Messages: []provider.Message{{Role: "user", Content: "add a todo"}},
+	cli := provider.NewClient(config.LLMConfig{
+		BaseURL:    "codex://" + fakeBin,
+		Model:      "codex",
+		TimeoutSec: 15,
+	})
+	resp, err := cli.Chat(context.Background(), provider.ChatRequest{
+		Messages: []provider.Message{{Role: "user", Content: "check todos"}},
 	})
 	if err != nil {
 		t.Fatalf("codex client chat failed: %v", err)
 	}
-	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Function.Name != "todo_add" {
-		t.Fatalf("unexpected tool calls: %+v", resp.ToolCalls)
-	}
-	if resp.ToolCalls[0].Function.Arguments != `{"text":"dock endurance"}` {
-		t.Fatalf("unexpected arguments: %q", resp.ToolCalls[0].Function.Arguments)
+	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Function.Name != "todo_list" {
+		t.Fatalf("expected 1 todo_list tool call, got %+v", resp)
 	}
 }

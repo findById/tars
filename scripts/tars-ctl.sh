@@ -190,7 +190,7 @@ cmd_up() {
   fi
 
   if [[ "${MOCK_SWITCH}" == "1" ]]; then
-    start_proc "mock_switch" "${WORKER_PY}" "${ROOT_DIR}/workers/mock_switch_mcp.py" \
+    start_proc "mock_switch" "${WORKER_PY}" "${ROOT_DIR}/examples/plugins/mock_switch/mock_switch_mcp.py" \
       --transport streamable-http --host "${MOCK_SWITCH_HOST}" --port "${MOCK_SWITCH_PORT}"
     if wait_tcp "${MOCK_SWITCH_HOST}" "${MOCK_SWITCH_PORT}" 6; then
       echo "[ready] mock_switch listening on http://${MOCK_SWITCH_HOST}:${MOCK_SWITCH_PORT}/mcp"

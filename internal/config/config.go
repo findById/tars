@@ -134,6 +134,10 @@ var cgnatNet = func() *net.IPNet {
 	return n
 }()
 
+func isAllowedPrivateOrLoopbackIP(ip net.IP) bool {
+	return ip != nil && (ip.IsLoopback() || ip.IsPrivate() || (cgnatNet != nil && cgnatNet.Contains(ip)))
+}
+
 type SiriConfig struct {
 	Enabled            bool   `json:"enabled"`
 	ListenAddr         string `json:"listen_addr"`
@@ -186,15 +190,64 @@ func (s SiriConfig) Validate() error {
 	return nil
 }
 
+type WebConfig struct {
+	Enabled       bool   `json:"enabled"`
+	ListenAddr    string `json:"listen_addr"`
+	Token         string `json:"token"`
+	TLSCert       string `json:"tls_cert"`
+	TLSKey        string `json:"tls_key"`
+	CertWarnDays  int    `json:"cert_warn_days"`
+	WatchInboxSec int    `json:"watch_inbox_sec"`
+}
+
+// Validate enforces explicit private/loopback binding, paired TLS cert/key, and fail-closed token auth for non-loopback Web UI.
+func (w WebConfig) Validate() error {
+	if !w.Enabled {
+		return nil
+	}
+	host, port, err := net.SplitHostPort(strings.TrimSpace(w.ListenAddr))
+	if err != nil || port == "" || strings.TrimSpace(host) == "" {
+		return fmt.Errorf("invalid web.listen_addr %q: expected explicit ip:port", w.ListenAddr)
+	}
+	if host == "0.0.0.0" || host == "::" || host == "*" {
+		return fmt.Errorf("web.listen_addr %q must not bind wildcard address", w.ListenAddr)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		if strings.EqualFold(host, "localhost") {
+			ip = net.ParseIP("127.0.0.1")
+		} else {
+			return fmt.Errorf("web.listen_addr %q must use a static IP or localhost", w.ListenAddr)
+		}
+	}
+	if !isAllowedPrivateOrLoopbackIP(ip) {
+		return fmt.Errorf("web.listen_addr %q must bind loopback or private LAN/WG IP", w.ListenAddr)
+	}
+	if !ip.IsLoopback() && strings.TrimSpace(w.Token) == "" {
+		return errors.New("web.token (or TARS_WEB_TOKEN) is required when web.listen_addr is non-loopback")
+	}
+	hasCert := strings.TrimSpace(w.TLSCert) != ""
+	hasKey := strings.TrimSpace(w.TLSKey) != ""
+	if hasCert != hasKey {
+		return errors.New("web.tls_cert and web.tls_key must either both be set or both be empty")
+	}
+	if w.CertWarnDays < 0 {
+		return fmt.Errorf("web.cert_warn_days must be >= 0, got %d", w.CertWarnDays)
+	}
+	return nil
+}
+
 type Config struct {
 	LLM           LLMConfig         `json:"llm"`
 	Workspace     string            `json:"workspace"`
 	DBPath        string            `json:"db_path"`
 	SessionWindow int               `json:"session_window"`
 	AutoSpeak     bool              `json:"auto_speak"`
+	DefaultSkill  string            `json:"default_skill,omitempty"`
 	Voice         VoiceConfig       `json:"voice"`
 	Bridge        BridgeConfig      `json:"bridge"`
 	Siri          SiriConfig        `json:"siri"`
+	Web           WebConfig         `json:"web"`
 	WakeWords     []string          `json:"wake_words"`
 	KWSThreshold  float64           `json:"kws_threshold"`
 	AllowFrom     []string          `json:"allow_from"`
@@ -221,6 +274,11 @@ func Default() Config {
 			ListenAddr:         "127.0.0.1:8787",
 			CertWarnDays:       30,
 			SyncTimeoutSeconds: 30,
+		},
+		Web: WebConfig{
+			Enabled:       false,
+			ListenAddr:    "127.0.0.1:8790",
+			WatchInboxSec: 3,
 		},
 	}
 }
@@ -297,6 +355,20 @@ func Load(path string) (Config, error) {
 	if v := os.Getenv("TARS_SIRI_TOKEN"); v != "" {
 		cfg.Siri.Token = v
 	}
+	if v := os.Getenv("TARS_WEB_TOKEN"); v != "" {
+		cfg.Web.Token = v
+	}
+	if strings.TrimSpace(cfg.Web.ListenAddr) == "" {
+		cfg.Web.ListenAddr = "127.0.0.1:8790"
+	}
+	if cfg.Web.WatchInboxSec == 0 {
+		cfg.Web.WatchInboxSec = 3
+	}
+	if cfg.Web.CertWarnDays == 0 {
+		cfg.Web.CertWarnDays = 30
+	}
+	cfg.Web.TLSCert = ExpandHome(strings.TrimSpace(cfg.Web.TLSCert))
+	cfg.Web.TLSKey = ExpandHome(strings.TrimSpace(cfg.Web.TLSKey))
 	if cfg.Siri.CertWarnDays == 0 {
 		cfg.Siri.CertWarnDays = 30
 	}
@@ -331,6 +403,9 @@ func Load(path string) (Config, error) {
 	}
 	if cfg.KWSThreshold <= 0 {
 		cfg.KWSThreshold = 0.5
+	}
+	if v := strings.TrimSpace(os.Getenv("TARS_DEFAULT_SKILL")); v != "" {
+		cfg.DefaultSkill = v
 	}
 	cfg.Workspace, cfg.DBPath = ExpandHome(cfg.Workspace), ExpandHome(cfg.DBPath)
 	return cfg, nil

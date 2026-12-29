@@ -11,11 +11,14 @@ Routes by response language automatically:
 from __future__ import annotations
 
 import argparse
+import atexit
+import fcntl
 import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -28,10 +31,15 @@ DRY_RUN = False
 SUPPORTED_BACKENDS = {"kokoro", "qwen3-tts-mlx"}
 MODELS_DIR = Path(os.environ.get("TARS_MODELS_DIR", "~/.tars/models")).expanduser()
 DEFAULT_EN_VOICE = os.environ.get("TARS_TTS_VOICE", "af_heart")
+PLAY_LOCK_PATH = Path(os.environ.get("TARS_TTS_LOCK_FILE", "~/.tars/runtime/tts_play.lock")).expanduser()
+PLAY_PID_PATH = Path(os.environ.get("TARS_TTS_PID_FILE", "~/.tars/runtime/tts_player.pid")).expanduser()
 
 _KOKORO_INSTANCE: Any = None
 _MATCHA_INSTANCE: Any = None
 _MODEL_LOCK = threading.Lock()
+_PLAY_THREAD_LOCK = threading.Lock()
+_ACTIVE_PLAYER_LOCK = threading.Lock()
+_ACTIVE_PLAYER: subprocess.Popen[bytes] | None = None
 
 server = MCPServer(
     name="tars-tts-worker",
@@ -41,6 +49,8 @@ server = MCPServer(
 )
 
 _RE_CJK = re.compile(r"[\u4e00-\u9fff]")
+_RE_LATIN_WORD = re.compile(r"[A-Za-z]{2,}")
+_RE_HAS_SPEECH = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
 _RE_CODE_BLOCK = re.compile(r"```.*?```", re.DOTALL)
 _RE_MD_LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _RE_MD_SYMBOLS = re.compile(r"[`*_#>|~]+")
@@ -52,6 +62,36 @@ def _clean_for_speech(text: str) -> str:
     s = _RE_MD_SYMBOLS.sub(" ", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s[:1200]
+
+
+def _split_bilingual_segments(text: str) -> list[tuple[str, str]]:
+    """Split mixed Chinese+English text into ordered (lang, chunk) pairs for dual-engine TTS."""
+    raw_chunks: list[tuple[str, str]] = []
+    # Split on CJK runs (keeping CJK punctuation with the CJK run) so English phrases use Kokoro af_heart.
+    parts = re.split(r"([\u4e00-\u9fff][\u4e00-\u9fff0-9，、。！？：；（）“”《》\s]*)", text)
+    for part in parts:
+        chunk = part.strip()
+        if not chunk or not _RE_HAS_SPEECH.search(chunk):
+            continue
+        seg_lang = "zh" if _RE_CJK.search(chunk) else "en"
+        if raw_chunks and raw_chunks[-1][0] == seg_lang:
+            sep = "" if seg_lang == "zh" else " "
+            raw_chunks[-1] = (seg_lang, raw_chunks[-1][1] + sep + chunk)
+        else:
+            raw_chunks.append((seg_lang, chunk))
+    return raw_chunks
+
+
+def _resample_linear(samples: Any, src_sr: int, dst_sr: int) -> Any:
+    import numpy as np  # type: ignore[import-not-found]
+
+    arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if src_sr == dst_sr or arr.size == 0:
+        return arr
+    dst_len = max(1, int(round(arr.size * float(dst_sr) / float(src_sr))))
+    x_old = np.linspace(0.0, 1.0, num=arr.size, endpoint=False)
+    x_new = np.linspace(0.0, 1.0, num=dst_len, endpoint=False)
+    return np.interp(x_new, x_old, arr).astype(np.float32)
 
 
 def _get_kokoro() -> tuple[Any, str] | tuple[None, None]:
@@ -113,7 +153,27 @@ def _warmup_models() -> None:
         pass
 
 
+def _stop_active_player() -> None:
+    global _ACTIVE_PLAYER
+    with _ACTIVE_PLAYER_LOCK:
+        proc = _ACTIVE_PLAYER
+        _ACTIVE_PLAYER = None
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+atexit.register(_stop_active_player)
+
+
 def _play_audio(wav_path: Path) -> tuple[bool, str]:
+    global _ACTIVE_PLAYER
     candidates: list[list[str]] = []
     if sys.platform == "darwin":
         candidates.append(["afplay", str(wav_path)])
@@ -123,14 +183,70 @@ def _play_audio(wav_path: Path) -> tuple[bool, str]:
             ["paplay", str(wav_path)],
             ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(wav_path)],
         ])
-    for cmd in candidates:
-        if shutil.which(cmd[0]):
+    cmd = next((c for c in candidates if shutil.which(c[0])), None)
+    if cmd is None:
+        return False, "no supported audio player found (afplay/aplay/paplay/ffplay)"
+
+    # Serialize audio playback across both threads and separate on-demand worker processes
+    # so two TTS responses can never talk over each other simultaneously.
+    PLAY_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with _PLAY_THREAD_LOCK:
+        with PLAY_LOCK_PATH.open("a+") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
-                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                with _ACTIVE_PLAYER_LOCK:
+                    _ACTIVE_PLAYER = proc
+                try:
+                    PLAY_PID_PATH.parent.mkdir(parents=True, exist_ok=True)
+                    PLAY_PID_PATH.write_text(str(proc.pid), encoding="utf-8")
+                except Exception:
+                    pass
+                try:
+                    rc = proc.wait(timeout=180)
+                finally:
+                    try:
+                        PLAY_PID_PATH.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    with _ACTIVE_PLAYER_LOCK:
+                        if _ACTIVE_PLAYER is proc:
+                            _ACTIVE_PLAYER = None
+                    if proc.poll() is None:
+                        proc.kill()
+                if rc != 0:
+                    return False, f"{cmd[0]} exited with code {rc}"
                 return True, cmd[0]
             except Exception as exc:
+                _stop_active_player()
                 return False, f"{cmd[0]} failed: {exc}"
-    return False, "no supported audio player found (afplay/aplay/paplay/ffplay)"
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+@server.tool(
+    name="tts_stop",
+    description="Immediately stop any active local audio playback started by TARS TTS.",
+)
+def tts_stop() -> str:
+    stopped = False
+    with _ACTIVE_PLAYER_LOCK:
+        if _ACTIVE_PLAYER is not None and _ACTIVE_PLAYER.poll() is None:
+            stopped = True
+    _stop_active_player()
+    if PLAY_PID_PATH.exists():
+        try:
+            pid = int(PLAY_PID_PATH.read_text(encoding="utf-8").strip())
+            PLAY_PID_PATH.unlink(missing_ok=True)
+            if pid > 1:
+                os.kill(pid, signal.SIGTERM)
+                stopped = True
+        except Exception:
+            try:
+                PLAY_PID_PATH.unlink(missing_ok=True)
+            except Exception:
+                pass
+    return json.dumps({"status": "ok", "stopped": stopped}, ensure_ascii=False)
 
 
 @server.tool(
@@ -159,17 +275,22 @@ def tts_speak(
     if not (0.5 <= speed <= 2.0):
         return json.dumps({"status": "error", "error": "speed must be between 0.5 and 2.0"}, ensure_ascii=False)
 
-    is_zh = bool(_RE_CJK.search(cleaned)) if lang == "auto" else (lang.lower() in {"zh", "zh-cn", "cmn"})
+    has_zh = bool(_RE_CJK.search(cleaned))
+    has_en = bool(_RE_LATIN_WORD.search(cleaned))
+    is_mixed = lang == "auto" and has_zh and has_en and voice in {"", "auto", "tars_default"}
+    is_zh = has_zh if lang == "auto" else (lang.lower() in {"zh", "zh-cn", "cmn"})
     eff_voice = DEFAULT_EN_VOICE if voice in {"", "auto", "tars_default"} else voice
 
     if DRY_RUN:
+        segs = _split_bilingual_segments(cleaned) if is_mixed else []
         return json.dumps(
             {
                 "status": "dry_run",
-                "backend": "matcha-zh" if is_zh else backend,
-                "voice": "matcha_zh_female" if is_zh else eff_voice,
+                "backend": "bilingual(kokoro+matcha)" if len(segs) > 1 else ("matcha-zh" if is_zh else backend),
+                "voice": f"{eff_voice}+matcha_zh_female" if len(segs) > 1 else ("matcha_zh_female" if is_zh else eff_voice),
                 "speed": speed,
-                "lang": "zh" if is_zh else "en-us",
+                "lang": "zh-en" if len(segs) > 1 else ("zh" if is_zh else "en-us"),
+                "segments": len(segs) if len(segs) > 1 else 1,
                 "play": play,
                 "output_path": output_path,
                 "spoken_chars": len(cleaned),
@@ -199,6 +320,50 @@ def tts_speak(
         digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:12]
         out_file = Path("~/.tars/workspace/tts").expanduser() / f"tars_{digest}.wav"
     out_file.parent.mkdir(parents=True, exist_ok=True)
+
+    # 0) Mixed Chinese + English -> stitch native Kokoro af_heart (EN) + Matcha-Vocos (ZH).
+    if is_mixed:
+        segs = _split_bilingual_segments(cleaned)
+        if len(segs) > 1:
+            matcha, matcha_name = _get_matcha_zh()
+            try:
+                kokoro, kokoro_name = _get_kokoro()
+            except ImportError:
+                kokoro, kokoro_name = None, None
+            if matcha is not None and kokoro is not None:
+                import numpy as np  # type: ignore[import-not-found]
+
+                target_sr = 24000
+                gap = np.zeros(int(target_sr * 0.16), dtype=np.float32)
+                pieces: list[Any] = []
+                for seg_lang, seg_text in segs:
+                    if seg_lang == "zh":
+                        audio = matcha.generate(seg_text, sid=0, speed=speed)
+                        pieces.append(_resample_linear(audio.samples, int(audio.sample_rate), target_sr))
+                    else:
+                        s_en, sr_en = kokoro.create(seg_text, voice=eff_voice, speed=speed, lang="en-us")
+                        pieces.append(_resample_linear(s_en, int(sr_en), target_sr))
+                    pieces.append(gap)
+                if pieces:
+                    combined = np.concatenate(pieces[:-1])
+                    sf.write(str(out_file), combined, target_sr)
+                    played, player_info = _play_audio(out_file) if play else (False, "skipped")
+                    return json.dumps(
+                        {
+                            "status": "ok",
+                            "backend": "bilingual(kokoro+matcha)",
+                            "model": f"{kokoro_name}+{matcha_name}",
+                            "voice": f"{eff_voice}+matcha_zh_female",
+                            "lang": "zh-en",
+                            "segments": len(segs),
+                            "sample_rate": target_sr,
+                            "duration_sec": round(len(combined) / float(target_sr), 2),
+                            "played": played,
+                            "player": player_info,
+                            "output_path": str(out_file),
+                        },
+                        ensure_ascii=False,
+                    )
 
     # 1) Chinese text -> warm Matcha-TTS + Vocos female voice (unless caller explicitly requested a Kokoro voice).
     if is_zh and voice in {"", "auto", "tars_default"}:
@@ -272,6 +437,8 @@ def main() -> None:
     args = parser.parse_args()
 
     DRY_RUN = args.dry_run
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda _s, _f: (_stop_active_player(), sys.exit(0)))
     if not DRY_RUN:
         threading.Thread(target=_warmup_models, daemon=True).start()
     if args.transport == "streamable-http":

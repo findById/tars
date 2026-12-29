@@ -16,21 +16,24 @@ import (
 )
 
 type voiceEvent struct {
-	Event     string   `json:"event"`
-	Word      string   `json:"word,omitempty"`
-	Text      string   `json:"text,omitempty"`
-	Error     string   `json:"error,omitempty"`
-	WakeWords []string `json:"wake_words,omitempty"`
+	Event      string   `json:"event"`
+	Word       string   `json:"word,omitempty"`
+	Text       string   `json:"text,omitempty"`
+	Error      string   `json:"error,omitempty"`
+	WakeWords  []string `json:"wake_words,omitempty"`
+	Continuous bool     `json:"continuous,omitempty"`
+	Seconds    float64  `json:"seconds,omitempty"`
 }
 
 // VoiceChannel bridges the isolated Python wake-word + STT listener into MessageBus.Inbound
-// and supports half-duplex Pause/Resume while TTS audio is playing.
+// and supports half-duplex Pause/Resume and wake-free continuous mode for active skills.
 type VoiceChannel struct {
-	bus     *bus.MessageBus
-	cfg     config.VoiceConfig
-	out     io.Writer
-	stdinMu sync.Mutex
-	stdin   io.WriteCloser
+	bus        *bus.MessageBus
+	cfg        config.VoiceConfig
+	out        io.Writer
+	stdinMu    sync.Mutex
+	stdin      io.WriteCloser
+	continuous bool
 }
 
 func NewVoice(b *bus.MessageBus, cfg config.VoiceConfig, out io.Writer) *VoiceChannel {
@@ -44,6 +47,32 @@ func (v *VoiceChannel) Name() string { return "voice" }
 
 func (v *VoiceChannel) Pause()  { v.sendControl("pause") }
 func (v *VoiceChannel) Resume() { v.sendControl("resume") }
+
+// EndSession terminates continuous/follow-up listening so the next resume drops straight to wake-word IDLE.
+func (v *VoiceChannel) EndSession() {
+	v.stdinMu.Lock()
+	v.continuous = false
+	stdin := v.stdin
+	v.stdinMu.Unlock()
+	if stdin != nil {
+		v.sendControl("end_session")
+	}
+}
+
+// SetContinuous toggles wake-free continuous listening (e.g. while in English Tutor or a Skill mode).
+func (v *VoiceChannel) SetContinuous(enabled bool) {
+	v.stdinMu.Lock()
+	v.continuous = enabled
+	stdin := v.stdin
+	v.stdinMu.Unlock()
+	if stdin != nil {
+		if enabled {
+			v.sendControl("continuous_on")
+		} else {
+			v.sendControl("continuous_off")
+		}
+	}
+}
 
 func (v *VoiceChannel) sendControl(cmd string) {
 	v.stdinMu.Lock()
@@ -100,6 +129,24 @@ func (v *VoiceChannel) Start(ctx context.Context) error {
 		switch ev.Event {
 		case "ready":
 			fmt.Fprintf(v.out, "\n[voice] wake listener active: %v\nyou> ", ev.WakeWords)
+			v.stdinMu.Lock()
+			wantCont := v.continuous
+			v.stdinMu.Unlock()
+			if wantCont {
+				v.sendControl("continuous_on")
+			}
+		case "mode":
+			if ev.Continuous {
+				fmt.Fprintf(v.out, "\n[voice] continuous conversation mode ON (no wake word needed)\nyou> ")
+			} else {
+				fmt.Fprintf(v.out, "\n[voice] continuous conversation mode OFF (back to wake-word mode)\nyou> ")
+			}
+		case "followup_start":
+			fmt.Fprintf(v.out, "\n[voice] follow-up window active (%.0fs — speak directly or say \"bye\" / \"拜拜\")\nyou> ", ev.Seconds)
+		case "followup_timeout":
+			fmt.Fprintf(v.out, "\n[voice] follow-up window ended -> back to wake-word idle.\nyou> ")
+		case "session_ended":
+			fmt.Fprintf(v.out, "\n[voice] conversation ended -> back to wake-word idle.\nyou> ")
 		case "heard":
 			if text := strings.TrimSpace(ev.Text); text != "" {
 				fmt.Fprintf(v.out, "\n[voice heard] %q (say \"塔斯\" or \"Hey TARS\" to wake)\nyou> ", text)

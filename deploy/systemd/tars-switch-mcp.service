@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/tars
-ExecStart=/opt/tars/workers/.venv/bin/python /opt/tars/workers/mock_switch_mcp.py --transport streamable-http --host 127.0.0.1 --port 8766 --state-file /var/lib/tars-switch/mock_switches.json
+ExecStart=/opt/tars/workers/.venv/bin/python /opt/tars/examples/plugins/mock_switch/mock_switch_mcp.py --transport streamable-http --host 127.0.0.1 --port 8766 --state-file /var/lib/tars-switch/mock_switches.json
 Restart=on-failure
 RestartSec=3
 

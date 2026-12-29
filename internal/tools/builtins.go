@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"tars/internal/store"
 )
@@ -37,21 +38,12 @@ func RegisterBuiltins(reg *Registry, workspace string, db *store.SQLiteStore) {
 		desc:   "Get the current local date, time, weekday, and timezone from the host clock.",
 		params: map[string]any{"type": "object", "properties": map[string]any{}},
 		fn: func(_ context.Context, _ map[string]any) (string, error) {
-			return getCurrentTime(), nil
-		},
-	})
-	reg.Register(&funcTool{
-		name: "get_weather",
-		desc: "Fetch live weather conditions and today's forecast for a city (leave city empty for local auto-detection).",
-		params: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"city": map[string]any{"type": "string", "description": "City name in Chinese or English, or empty for current location"},
-			},
-		},
-		fn: func(ctx context.Context, args map[string]any) (string, error) {
-			city, _ := args["city"].(string)
-			return fetchWeather(ctx, city)
+			now := time.Now()
+			zone, offset := now.Zone()
+			return fmt.Sprintf(
+				"local_time=%s weekday=%s timezone=%s (UTC%+d) unix=%d",
+				now.Format("2006-01-02 15:04:05"), now.Weekday().String(), zone, offset/3600, now.Unix(),
+			), nil
 		},
 	})
 	reg.Register(&funcTool{
@@ -125,28 +117,6 @@ func RegisterBuiltins(reg *Registry, workspace string, db *store.SQLiteStore) {
 				return fmt.Sprintf("Todo #%d not found.", id), nil
 			}
 			return fmt.Sprintf("Marked todo #%d as done.", id), nil
-		},
-	})
-	reg.Register(&funcTool{
-		name: "save_ocr_doc", desc: "Persist an OCR document summary idempotently by hash.",
-		params: map[string]any{
-			"type": "object", "required": []string{"path", "summary"},
-			"properties": map[string]any{
-				"path": map[string]any{"type": "string"}, "doc_hash": map[string]any{"type": "string"}, "summary": map[string]any{"type": "string"},
-			},
-		},
-		fn: func(_ context.Context, args map[string]any) (string, error) {
-			path, summary := strings.TrimSpace(fmt.Sprint(args["path"])), strings.TrimSpace(fmt.Sprint(args["summary"]))
-			hash, _ := args["doc_hash"].(string)
-			if strings.TrimSpace(hash) == "" {
-				sum := sha256.Sum256([]byte(path + "\n" + summary))
-				hash = hex.EncodeToString(sum[:])
-			}
-			id, err := db.UpsertOCRDoc(path, hash, summary)
-			if err != nil {
-				return "", err
-			}
-			return fmt.Sprintf("Saved OCR doc #%d (hash=%s)", id, hash[:12]), nil
 		},
 	})
 	reg.Register(&funcTool{
@@ -234,6 +204,98 @@ func RegisterBuiltins(reg *Registry, workspace string, db *store.SQLiteStore) {
 				_ = syncAutoMemoriesMarkdown(workspace, db)
 			}
 			return fmt.Sprintf("Deleted memory #%d.", id), nil
+		},
+	})
+	reg.Register(&funcTool{
+		name: "search_knowledge",
+		desc: "Search the local knowledge vault (archived PDFs, OCR scans, DOCX, meeting audio transcripts, and notes) and return traceable snippets with exact source filename and page/timestamp citations.",
+		params: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"query": map[string]any{"type": "string", "description": "Chinese or English search keywords; leave empty for latest excerpts"},
+				"limit": map[string]any{"type": "integer", "description": "Max snippets to return (default 6, max 20)"},
+			},
+		},
+		fn: func(_ context.Context, args map[string]any) (string, error) {
+			query, _ := args["query"].(string)
+			limit := 6
+			if rawLim, ok := args["limit"]; ok && rawLim != nil {
+				if v, err := toInt64(rawLim); err == nil && v > 0 {
+					limit = int(v)
+				}
+			}
+			if limit > 20 {
+				limit = 20
+			}
+			hits, err := db.SearchKnowledge(query, limit)
+			if err != nil {
+				return "", err
+			}
+			return FormatKnowledgeHits(hits), nil
+		},
+	})
+	reg.Register(&funcTool{
+		name: "list_knowledge_docs",
+		desc: "List archived documents in the local knowledge vault (filterable by doc_type: pdf, image, docx, audio, note, text).",
+		params: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"doc_type": map[string]any{"type": "string", "description": "Optional filter: all, pdf, image, docx, audio, note, text"},
+				"limit":    map[string]any{"type": "integer"},
+			},
+		},
+		fn: func(_ context.Context, args map[string]any) (string, error) {
+			docType, _ := args["doc_type"].(string)
+			limit := 20
+			if rawLim, ok := args["limit"]; ok && rawLim != nil {
+				if v, err := toInt64(rawLim); err == nil && v > 0 {
+					limit = int(v)
+				}
+			}
+			docs, err := db.ListKnowledgeDocs(docType, limit)
+			if err != nil {
+				return "", err
+			}
+			return FormatKnowledgeDocs(docs), nil
+		},
+	})
+	reg.Register(&funcTool{
+		name: "ingest_note",
+		desc: "Save a structured note or summary directly into the searchable local knowledge vault.",
+		params: map[string]any{
+			"type":     "object",
+			"required": []string{"title", "content"},
+			"properties": map[string]any{
+				"title":   map[string]any{"type": "string"},
+				"content": map[string]any{"type": "string"},
+				"tags":    map[string]any{"type": "string"},
+			},
+		},
+		fn: func(_ context.Context, args map[string]any) (string, error) {
+			title := strings.TrimSpace(fmt.Sprint(args["title"]))
+			content := strings.TrimSpace(fmt.Sprint(args["content"]))
+			tags, _ := args["tags"].(string)
+			if title == "" || content == "" {
+				return "", fmt.Errorf("title and content are required")
+			}
+			sum := sha256.Sum256([]byte(title + "\n" + content))
+			hash := hex.EncodeToString(sum[:])
+			summary := content
+			if runes := []rune(summary); len(runes) > 160 {
+				summary = string(runes[:160]) + "..."
+			}
+			docID, err := db.UpsertKnowledgeDoc(store.KnowledgeDoc{
+				Title:      title,
+				SourcePath: "note://" + title,
+				DocType:    "note",
+				DocHash:    hash,
+				Summary:    summary,
+				Tags:       tags,
+			}, []store.DocChunk{{ChunkIndex: 1, Locator: "note", Content: content}})
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("Indexed knowledge note #%d (%s)", docID, title), nil
 		},
 	})
 }
@@ -361,6 +423,32 @@ func FormatMemories(memories []store.Memory) string {
 		} else {
 			fmt.Fprintf(&sb, "- #%d [%s] %s\n", m.ID, m.Category, m.Content)
 		}
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}
+
+func FormatKnowledgeHits(hits []store.KnowledgeHit) string {
+	if len(hits) == 0 {
+		return "No matching knowledge excerpts found."
+	}
+	var sb strings.Builder
+	for _, h := range hits {
+		snippet := strings.Join(strings.Fields(h.Content), " ")
+		if runes := []rune(snippet); len(runes) > 260 {
+			snippet = string(runes[:260]) + "..."
+		}
+		fmt.Fprintf(&sb, "- [%s | %s] (%s) %s\n", h.Title, h.Locator, h.DocType, snippet)
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}
+
+func FormatKnowledgeDocs(docs []store.KnowledgeDoc) string {
+	if len(docs) == 0 {
+		return "Knowledge vault is empty. Drop files into workspace/inbox/ or upload via Web Console."
+	}
+	var sb strings.Builder
+	for _, d := range docs {
+		fmt.Fprintf(&sb, "- #%d [%s] %s (%d chunks) %s\n", d.ID, d.DocType, d.Title, d.ChunkCount, d.ArchivePath)
 	}
 	return strings.TrimRight(sb.String(), "\n")
 }

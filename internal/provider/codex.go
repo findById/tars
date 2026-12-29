@@ -35,16 +35,9 @@ const codexOutputSchema = `{
   "additionalProperties": false
 }`
 
-// NewClient selects CodexCLIClient when base_url starts with "codex://", else OpenAIClient.
-func NewClient(cfg config.LLMConfig) Client {
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfg.BaseURL)), "codex://") {
-		return NewCodexCLIClient(cfg)
-	}
-	return NewOpenAIClient(cfg)
-}
-
-// CodexCLIClient uses local `codex exec` in ephemeral read-only mode as a reasoning backend
-// while keeping all tool execution, sandboxing, and confirmation gates inside TARS.
+// CodexCLIClient is the single built-in reference CLI reasoning backend (`codex://local`)
+// for zero-extra-process open-source testing. Other CLIs (claude/gemini/kiro/mock) should
+// connect via the external OpenAI-compatible shim in workers/openai_cli_shim.py.
 type CodexCLIClient struct {
 	bin     string
 	model   string

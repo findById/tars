@@ -27,6 +27,7 @@ type CLIChannel struct {
 	confirmCh   chan string
 	autoSpeak   atomic.Bool
 	speakFn     SpeakFunc
+	onTurnDone  func()
 	interceptor OutboundInterceptor
 }
 
@@ -54,6 +55,9 @@ func (c *CLIChannel) SetAutoSpeak(v bool) { c.autoSpeak.Store(v) }
 func (c *CLIChannel) SetSpeaker(fn SpeakFunc, enabled bool) {
 	c.speakFn = fn
 	c.autoSpeak.Store(enabled)
+}
+func (c *CLIChannel) SetOnTurnDone(fn func()) {
+	c.onTurnDone = fn
 }
 func (c *CLIChannel) SetOutboundInterceptor(fn OutboundInterceptor) {
 	c.interceptor = fn
@@ -148,7 +152,12 @@ func (c *CLIChannel) Start(ctx context.Context) error {
 					select {
 					case speakCh <- msg.Text:
 					default:
+						if c.onTurnDone != nil {
+							c.onTurnDone()
+						}
 					}
+				} else if c.onTurnDone != nil {
+					c.onTurnDone()
 				}
 			}
 		}

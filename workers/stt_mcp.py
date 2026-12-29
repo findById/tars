@@ -3,6 +3,8 @@
 
 Reads wake_words and kws_threshold from ~/.tars/config.json (or --config / TARS_CONFIG),
 and loads ONNX weights lazily from ~/.tars/models/.
+Supports both short utterances (`stt_transcribe`) and chunked long recordings
+(`stt_transcribe_long`) with `[MM:SS-MM:SS]` traceable timestamps.
 """
 
 from __future__ import annotations
@@ -10,6 +12,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +29,7 @@ _SENSE_VOICE: Any = None
 
 server = MCPServer(
     name="tars-stt-worker",
-    version="0.1.0",
+    version="0.2.0",
     description="Isolated local STT (SenseVoice) and KWS wake-word worker for TARS",
     log_level="WARNING",
 )
@@ -63,33 +68,83 @@ def _read_mono_float32(audio_path: Path) -> tuple[Any, int]:
     return samples, int(sr)
 
 
-@server.tool(
-    name="stt_transcribe",
-    description="Transcribe local WAV/FLAC audio via sherpa-onnx SenseVoice (or dry-run diagnostic).",
-)
-def stt_transcribe(audio_path: str, language: str = "auto") -> str:
-    global _SENSE_VOICE
-    target = Path(audio_path).expanduser()
-    if DRY_RUN:
-        return json.dumps(
-            {
-                "status": "dry_run",
-                "engine": "sherpa-onnx/sense-voice (dry-run)",
-                "audio_path": str(target),
-                "exists": target.exists(),
-                "language": language,
-                "text": "[dry-run] transcription placeholder",
-            },
-            ensure_ascii=False,
+def _ensure_decodable_wav(src: Path) -> tuple[Path, bool]:
+    """Convert non-WAV/FLAC formats (.m4a/.mp3/.webm/.ogg) into a temporary 16kHz mono WAV."""
+    if src.suffix.lower() in {".wav", ".flac"}:
+        return src, False
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix="tars_stt_", suffix=".wav")
+    os.close(tmp_fd)
+    tmp_path = Path(tmp_name)
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        proc = subprocess.run(
+            [ffmpeg, "-y", "-i", str(src), "-ac", "1", "-ar", "16000", "-f", "wav", str(tmp_path)],
+            capture_output=True,
+            text=True,
+            timeout=120,
         )
+        if proc.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
+            return tmp_path, True
 
-    if not target.exists():
-        return json.dumps({"status": "error", "error": f"audio file not found: {target}"}, ensure_ascii=False)
+    afconvert = shutil.which("afconvert")
+    if afconvert:
+        proc = subprocess.run(
+            [afconvert, "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(src), str(tmp_path)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if proc.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
+            return tmp_path, True
 
+    tmp_path.unlink(missing_ok=True)
+    raise RuntimeError(f"cannot decode {src.suffix} audio: install ffmpeg (or convert to 16kHz WAV)")
+
+
+def _format_mmss(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    return f"{sec // 60:02d}:{sec % 60:02d}"
+
+
+def _split_audio_chunks(samples: Any, sr: int, chunk_seconds: int = 20) -> list[tuple[float, float, Any]]:
+    """Split waveform into ~chunk_seconds windows, choosing a low-energy boundary to avoid cutting words."""
+    import numpy as np  # type: ignore[import-not-found]
+
+    total = len(samples)
+    if total == 0 or sr <= 0:
+        return []
+    max_len = max(sr * 5, sr * max(5, min(chunk_seconds, 60)))
+    search_win = min(sr * 4, max_len // 3)
+    frame = max(1, int(sr * 0.2))
+
+    chunks: list[tuple[float, float, Any]] = []
+    start = 0
+    while start < total:
+        end = min(total, start + max_len)
+        if end < total and end - start > search_win + frame:
+            # Find quietest 200ms frame in the trailing search window.
+            best_pos = end
+            best_rms = float("inf")
+            scan_start = max(start + frame, end - search_win)
+            for pos in range(scan_start, end - frame, frame):
+                seg = samples[pos : pos + frame]
+                rms = float(np.sqrt(np.mean(seg * seg)))
+                if rms < best_rms:
+                    best_rms = rms
+                    best_pos = pos + frame // 2
+            end = best_pos
+        chunks.append((start / sr, end / sr, samples[start:end]))
+        start = end
+    return chunks
+
+
+def _load_sense_voice(language: str = "auto") -> tuple[Any | None, Path | None, str | None]:
+    global _SENSE_VOICE
     try:
         import sherpa_onnx  # type: ignore[import-not-found]
     except ImportError:
-        return json.dumps(
+        return None, None, json.dumps(
             {
                 "status": "diagnostic",
                 "error": "sherpa_onnx is not installed in worker venv",
@@ -100,7 +155,7 @@ def stt_transcribe(audio_path: str, language: str = "auto") -> str:
 
     model_dir = _find_model_dir("sense-voice")
     if model_dir is None:
-        return json.dumps(
+        return None, None, json.dumps(
             {
                 "status": "diagnostic",
                 "error": f"SenseVoice model not found under {MODELS_DIR}",
@@ -122,11 +177,45 @@ def stt_transcribe(audio_path: str, language: str = "auto") -> str:
             language="" if language == "auto" else language,
             use_itn=True,
         )
+    return _SENSE_VOICE, model_dir, None
 
-    samples, sr = _read_mono_float32(target)
-    stream = _SENSE_VOICE.create_stream()
+
+@server.tool(
+    name="stt_transcribe",
+    description="Transcribe local WAV/FLAC audio via sherpa-onnx SenseVoice (or dry-run diagnostic).",
+)
+def stt_transcribe(audio_path: str, language: str = "auto") -> str:
+    target = Path(audio_path).expanduser()
+    if DRY_RUN:
+        return json.dumps(
+            {
+                "status": "dry_run",
+                "engine": "sherpa-onnx/sense-voice (dry-run)",
+                "audio_path": str(target),
+                "exists": target.exists(),
+                "language": language,
+                "text": "[dry-run] transcription placeholder",
+            },
+            ensure_ascii=False,
+        )
+
+    if not target.exists():
+        return json.dumps({"status": "error", "error": f"audio file not found: {target}"}, ensure_ascii=False)
+
+    recognizer, model_dir, err_json = _load_sense_voice(language)
+    if err_json is not None or recognizer is None or model_dir is None:
+        return err_json or json.dumps({"status": "error", "error": "failed to initialize SenseVoice"})
+
+    wav_path, cleanup = _ensure_decodable_wav(target)
+    try:
+        samples, sr = _read_mono_float32(wav_path)
+    finally:
+        if cleanup:
+            wav_path.unlink(missing_ok=True)
+
+    stream = recognizer.create_stream()
     stream.accept_waveform(sr, samples)
-    _SENSE_VOICE.decode_stream(stream)
+    recognizer.decode_stream(stream)
     return json.dumps(
         {
             "status": "ok",
@@ -135,6 +224,79 @@ def stt_transcribe(audio_path: str, language: str = "auto") -> str:
             "audio_path": str(target),
             "sample_rate": sr,
             "text": stream.result.text.strip(),
+        },
+        ensure_ascii=False,
+    )
+
+
+@server.tool(
+    name="stt_transcribe_long",
+    description="Transcribe long local recordings (WAV/FLAC/M4A/MP3/WebM) with offline chunking and [MM:SS-MM:SS] timestamps.",
+)
+def stt_transcribe_long(audio_path: str, language: str = "auto", chunk_seconds: int = 20) -> str:
+    target = Path(audio_path).expanduser()
+    if DRY_RUN:
+        return json.dumps(
+            {
+                "status": "dry_run",
+                "engine": "sherpa-onnx/sense-voice-long (dry-run)",
+                "audio_path": str(target),
+                "exists": target.exists(),
+                "language": language,
+                "duration_sec": 20.0,
+                "text": "[dry-run] long recording transcription placeholder",
+                "segments": [
+                    {
+                        "locator": "00:00-00:20",
+                        "text": "[dry-run] long recording transcription placeholder",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+
+    if not target.exists():
+        return json.dumps({"status": "error", "error": f"audio file not found: {target}"}, ensure_ascii=False)
+
+    recognizer, model_dir, err_json = _load_sense_voice(language)
+    if err_json is not None or recognizer is None or model_dir is None:
+        return err_json or json.dumps({"status": "error", "error": "failed to initialize SenseVoice"})
+
+    try:
+        wav_path, cleanup = _ensure_decodable_wav(target)
+    except Exception as exc:
+        return json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False)
+
+    try:
+        samples, sr = _read_mono_float32(wav_path)
+    finally:
+        if cleanup:
+            wav_path.unlink(missing_ok=True)
+
+    duration_sec = round(len(samples) / float(sr), 2) if sr > 0 else 0.0
+    segments: list[dict[str, str]] = []
+    full_lines: list[str] = []
+    for start_s, end_s, chunk_samples in _split_audio_chunks(samples, sr, chunk_seconds=chunk_seconds):
+        stream = recognizer.create_stream()
+        stream.accept_waveform(sr, chunk_samples)
+        recognizer.decode_stream(stream)
+        txt = stream.result.text.strip()
+        if not txt:
+            continue
+        locator = f"{_format_mmss(start_s)}-{_format_mmss(end_s)}"
+        segments.append({"locator": locator, "text": txt})
+        full_lines.append(f"[{locator}] {txt}")
+
+    return json.dumps(
+        {
+            "status": "ok",
+            "engine": "sherpa-onnx/sense-voice-long",
+            "model": model_dir.name,
+            "audio_path": str(target),
+            "sample_rate": sr,
+            "duration_sec": duration_sec,
+            "text": "\n".join(full_lines),
+            "segments": segments,
         },
         ensure_ascii=False,
     )

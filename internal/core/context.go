@@ -13,7 +13,14 @@ const maxMemoryChars = 8000
 
 type SkillMeta struct {
 	Name, Description, RelPath, Body string
+	Aliases                          []string
 	Always                           bool
+	DisableTools                     bool
+	IsolatedHistory                  bool
+	LockedSessions                   []string
+	BlocklistFile                    string
+	BlockReplyZH                     string
+	BlockReplyEN                     string
 }
 
 // ContextBuilder assembles the system prompt from soft memory and progressive SKILL.md disclosure.
@@ -25,6 +32,7 @@ type ContextBuilder struct {
 func NewContextBuilder(workspace string, extraSkillDirs ...string) *ContextBuilder {
 	return &ContextBuilder{workspace: workspace, extraSkillDirs: extraSkillDirs}
 }
+func (b *ContextBuilder) Skills() ([]SkillMeta, error) { return b.discoverSkills() }
 func (b *ContextBuilder) SoulParams() (string, string) {
 	return ParseSoulParams(filepath.Join(b.workspace, "SOUL.md"))
 }
@@ -153,8 +161,30 @@ func parseSkillMarkdown(raw, relPath string) SkillMeta {
 			meta.Name = val
 		case "description":
 			meta.Description = val
+		case "aliases":
+			for _, part := range strings.FieldsFunc(val, func(r rune) bool { return r == ',' || r == '，' || r == ';' }) {
+				if a := strings.Trim(strings.TrimSpace(part), `"'[]`); a != "" {
+					meta.Aliases = append(meta.Aliases, a)
+				}
+			}
 		case "always":
 			meta.Always = strings.EqualFold(val, "true")
+		case "tools":
+			meta.DisableTools = strings.EqualFold(val, "none") || strings.EqualFold(val, "off") || strings.EqualFold(val, "false")
+		case "isolated_history":
+			meta.IsolatedHistory = strings.EqualFold(val, "true")
+		case "locked_sessions":
+			for _, part := range strings.FieldsFunc(val, func(r rune) bool { return r == ',' || r == '，' || r == ';' }) {
+				if p := strings.Trim(strings.TrimSpace(part), `"'[]`); p != "" {
+					meta.LockedSessions = append(meta.LockedSessions, p)
+				}
+			}
+		case "blocklist_file":
+			meta.BlocklistFile = val
+		case "block_reply_zh":
+			meta.BlockReplyZH = val
+		case "block_reply_en":
+			meta.BlockReplyEN = val
 		}
 	}
 	meta.Body = strings.TrimSpace(strings.Join(lines[endIdx+1:], "\n"))

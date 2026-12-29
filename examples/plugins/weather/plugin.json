@@ -1,0 +1,12 @@
+{
+  "name": "weather",
+  "version": "1.0.0",
+  "enabled": true,
+  "kind": "mcp",
+  "transport": "stdio",
+  "command": "uv",
+  "args": ["run", "--project", "../../workers", "python", "weather_mcp.py"],
+  "on_demand": true,
+  "requires_confirm": false,
+  "env_allowlist": ["TARS_DEFAULT_CITY"]
+}
